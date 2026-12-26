@@ -1241,8 +1241,9 @@ extern "C" void opd2515_wifi_net_on_manual_leave(void) {
     const bool notified = __atomic_exchange_n(&gNet.enterpriseAssocAccepted, false, __ATOMIC_ACQ_REL);
     gNet.expectedJoinGen = 0u;
     gNet.manualJoinGen = 0u;
-    // The cancelled generation can no longer complete through onConnectDone.
+    // Fail a waiter. Otherwise clear stale success without losing a prior error on repeated leave.
     if (pending) gNet.assocResult = kAssocFailed;
+    else if (gNet.assocResult == kAssocOk) gNet.assocResult = kAssocPending;
     postLinkDown(false, 3);
     if (pending && !notified) postAssocResult(false);
     IOLockUnlock(gNet.ioctlLock);

@@ -2215,6 +2215,19 @@ static void testPreparedJoinIdentity() {
     }
 }
 
+static void leaveCompletedJoin(int result, int afterLeave) {
+    assert(!gNet.joinPending && gNet.assocResult == result);
+    const auto events = gNet.assoc;
+    for (int i = 0; i < 2; ++i) {
+        opd2515_wifi_net_on_manual_leave();
+        // Leave clears success to the baseline GET value (0). It must not
+        // replace an error or send a second association result.
+        assert(gNet.assocResult == afterLeave && gNet.assoc == events);
+        runQueueStep();
+        assert(!opd2515_wifi_teardown_pending() && gNet.assocResult == afterLeave);
+    }
+}
+
 static void testRealCompletionAndManualJoin() {
     gNet = {};
     gWifi.staState = OPD_STA_IDLE;
@@ -2247,6 +2260,7 @@ static void testRealCompletionAndManualJoin() {
     onConnectDone(OPD_WIFI_RES_OK);
     assert(gNet.linkUp == 1 && gNet.connectionId == 1 && !gNet.manualJoinGen && gNet.assoc == 1);
     assert(wifiManualJoinStatus(b, seq).result == OPD_WIFI_RES_OK);
+    leaveCompletedJoin(kAssocOk, kAssocPending);
     gNet = {};
     gWifi.staState = OPD_STA_IDLE;
     queueJoin('C');
@@ -2259,6 +2273,23 @@ static void testRealCompletionAndManualJoin() {
     gWifi.doneConnGen = gWifi.activeConnGen;
     onConnectDone(OPD_WIFI_RES_OK);
     assert(gNet.linkUp == 1 && gNet.assoc == 1 && !gNet.joinPending);
+    leaveCompletedJoin(kAssocOk, kAssocPending);
+
+    const struct { int result, before, after; } cases[] = {
+        {OPD_WIFI_RES_OK, kAssocOk, kAssocPending},
+        {OPD_WIFI_RES_BAD_KEY, kAssocBadKey, kAssocBadKey},
+        {OPD_WIFI_RES_TIMEOUT, kAssocTimeout, kAssocTimeout},
+    };
+    for (const auto &entry : cases) {
+        gNet = {};
+        queueJoin('D');
+        runQueueStep();
+        gNet.expectedJoinGen = gWifi.activeConnGen = gWifi.doneConnGen = gWifi.activeConnReq.gen;
+        gNet.joinPending = true;
+        onConnectDone(entry.result);
+        assert(gNet.assoc == 1);
+        leaveCompletedJoin(entry.before, entry.after);
+    }
 }
 } // namespace wifi_queue_test
 
