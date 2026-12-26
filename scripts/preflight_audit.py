@@ -401,6 +401,10 @@ def _audit_keyboard_anti_regression(gate_label: str) -> list[str]:
         ddr_idx = gt_body.find("govTickDdrAuto(")
         if fg_idx < 0 or ddr_idx < 0 or "\n    }\n" not in gt_body[fg_idx:ddr_idx]:
             errs.append(f"{gate_label}: govTickDdrAuto() must remain decoupled from gGov.freqGovOn block (K4.1)")
+        gt_code = "\n".join(re.sub(r"//.*$", "", ln) for ln in gt_body.splitlines())
+        if "allowBoost = cpuBoostAllowed(ts, d," not in gt_code or "darkBusyMs(d, busiest[d], darkBusyAllowed(ts, d," not in gt_code:
+            errs.append(f"{gate_label}: govTickOnce() must gate the big-core boost and the screen-off clocks with "
+                        "cpuBoostAllowed()/darkBusyAllowed(), which need the cluster's own temperature")
     return errs
 
 

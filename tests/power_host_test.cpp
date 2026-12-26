@@ -383,6 +383,41 @@ static void testCpuGovernorAndBoost() {
     assert(st.curIdx == 20u);
 }
 
+// The boost of the big cores and the screen-off clocks above 1.2 GHz go by the cluster's own sensors. Unmapped, or 0.0 / -0.1 C (no
+// power or clock): neither, even with the other sensors cool. Real frost (-5.0 C) is a temperature.
+static void testNoHigherClocksWithoutTemp() {
+    static constexpr uint32_t kKhz[5] = { 2995200, 3148800, 3244800, 3436800, 3801600 };
+    ScmiPerfLevel l[5] = {};
+    for (uint32_t i = 0; i < 5u; ++i) { l[i].level = i; l[i].khz = kKhz[i]; }
+    CpuGovConfig c = {};
+    c.headroomPct = 145u; c.topSustainedIdx = 3u; c.maxBoostIdx = 4u; c.boostMaxTempDeciC = 750; c.allowBoost = true;
+
+    TsensSummary ts = {};
+    ts.perfMaxDeciC = ts.primeMaxDeciC = ts.overallMaxDeciC = 450;
+    assert(cpuBoostAllowed(ts, 1u, false, true, false) && darkBusyAllowed(ts, 1u, true, true) && darkBusyAllowed(ts, 0u, true, true));
+    assert(!cpuBoostAllowed(ts, 0u, false, true, false));                                       // the middle cores have no boost
+    assert(!cpuBoostAllowed(ts, 1u, true, true, false) && !cpuBoostAllowed(ts, 1u, false, false, false) &&
+           !cpuBoostAllowed(ts, 1u, false, true, true));                                       // screen off, turbo off, all-core cap
+    assert(!darkBusyAllowed(ts, 1u, false, true) && !darkBusyAllowed(ts, 1u, true, false));    // screen on, or cpu.dark 0
+    ts.perfMaxDeciC = ts.primeMaxDeciC = -50;
+    assert(cpuBoostAllowed(ts, 1u, false, true, false) && darkBusyAllowed(ts, 0u, true, true));
+
+    const int32_t kNoTemp[] = { 0, -1, kTsensInvalidDeciC };
+    for (const int32_t none : kNoTemp) {
+        ts.perfMaxDeciC = ts.primeMaxDeciC = none;
+        ts.overallMaxDeciC = 450;                                                                // other sensors cool
+        assert(!cpuBoostAllowed(ts, 1u, false, true, false));
+        assert(!darkBusyAllowed(ts, 0u, true, true) && !darkBusyAllowed(ts, 1u, true, true));
+        // cpuGovStep itself: no boost on such a reading, also when no other sensor stands in for it.
+        CpuGovDomainState st = {};
+        st.curIdx = 3u;
+        assert(cpuGovStep(l, 5u, c, st, 1000u, groupTempDeciC(none, none), 3u, 3u, 0u, true, false) == 3u);
+    }
+    CpuGovDomainState st = {};
+    st.curIdx = 3u;
+    assert(cpuGovStep(l, 5u, c, st, 1000u, 450, 3u, 3u, 0u, true, false) == 4u);
+}
+
 static void testGpuDcvs() {
     // Adreno 829 17 OPPs (1-indexed: opp 1=195 MHz, opp 5=589 MHz, opp 17=1225 MHz)
     static constexpr uint32_t kOppMhz[18] = {
@@ -2087,6 +2122,7 @@ int main() {
     testBatteryTimeEstimate();
     testThermalProtectionAndShellGears();
     testCpuGovernorAndBoost();
+    testNoHigherClocksWithoutTemp();
     testGov12msTickTimingContracts();
     testGpuDcvs();
     testDdrBcmVoting();
