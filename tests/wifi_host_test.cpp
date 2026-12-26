@@ -1960,18 +1960,32 @@ static void testRetiringLinkLoss() {
 }
 
 static void testSerialLeaveOrdering() {
-    gNet = {};
-    queueJoin('A');
-    gNet.joinPending = true;
-    gNet.expectedJoinGen = opd2515_wifi_get_queued_join_gen();
-    serialLeave = true;
-    opd2515_wifi_net_on_manual_leave();
-    serialLeave = false;
-    assert(!ioctlMutex && !gNet.joinPending && gNet.down == 1 && !opd2515_wifi_has_pending_connect());
-    runQueueStep();
-    queueJoin('B');
-    assert(opd2515_wifi_get_queued_join_gen() != gNet.expectedJoinGen);
-    runQueueStep();
+    enum Case { Queued, Dequeued, Accepted };
+    for (auto scenario : {Queued, Dequeued, Accepted}) {
+        gNet = {};
+        queueJoin('A');
+        const auto a = opd2515_wifi_get_queued_join_gen();
+        gNet.joinPending = true;
+        gNet.expectedJoinGen = a;
+        if (scenario != Queued) {
+            runQueueStep();
+            gWifi.activeConnGen = a;
+        }
+        if (scenario == Accepted) onConnectDone(OPD_WIFI_RES_ASSOC_ACCEPTED);
+        assert(gNet.assoc == (scenario == Accepted ? 1u : 0u));
+        serialLeave = true;
+        opd2515_wifi_net_on_manual_leave();
+        serialLeave = false;
+        assert(!ioctlMutex && !gNet.joinPending && gNet.down == 1 && !opd2515_wifi_has_pending_connect());
+        assert(!gNet.enterpriseAssocAccepted && !gNet.expectedJoinGen);
+        assert(gNet.assoc == 1 && gNet.assocResult == kAssocFailed);
+        opd2515_wifi_net_on_manual_leave();
+        assert(gNet.assoc == 1 && gNet.assocResult == kAssocFailed);
+        runQueueStep();
+        queueJoin('B');
+        assert(opd2515_wifi_get_queued_join_gen() != a);
+        runQueueStep();
+    }
 }
 
 static void testDisconnectOrdering() {

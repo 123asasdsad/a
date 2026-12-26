@@ -1237,11 +1237,14 @@ extern "C" void opd2515_wifi_net_on_manual_leave(void) {
     // Serialize cancellation and notification with UI admission.
     opd2515_wifi_req_disconnect();
     gNet.recovery.disconnect();
-    gNet.assocResult = kAssocPending;
-    __atomic_store_n(&gNet.joinPending, false, __ATOMIC_RELEASE);
-    __atomic_store_n(&gNet.enterpriseAssocAccepted, false, __ATOMIC_RELEASE);
+    const bool pending = __atomic_exchange_n(&gNet.joinPending, false, __ATOMIC_ACQ_REL);
+    const bool notified = __atomic_exchange_n(&gNet.enterpriseAssocAccepted, false, __ATOMIC_ACQ_REL);
+    gNet.expectedJoinGen = 0u;
     gNet.manualJoinGen = 0u;
+    // The cancelled generation can no longer complete through onConnectDone.
+    if (pending) gNet.assocResult = kAssocFailed;
     postLinkDown(false, 3);
+    if (pending && !notified) postAssocResult(false);
     IOLockUnlock(gNet.ioctlLock);
 }
 
