@@ -1619,6 +1619,25 @@ static void testWifiFirstFault() {
     assert(s.marks[WF_SLAVE].a == 0x106 && s.marks[WF_FATAL].a == 0x107);
 }
 
+// en0 and awdl0 output counters after frames pass IONetworkInterface::if_output() and then the driver
+// (wifiNetOutput() / awdlOutput()). if_output() adds each frame's length to the byte count, and a packet count
+// of 0 because the drivers keep no IONetworkStats; the driver then adds opd_if_output_stat().
+static void testIfOutputCountsEachByteOnce() {
+    struct IfnetOut { uint64_t packets, bytes, errors; } ifnet = {0u, 0u, 0u};
+    auto sendFrame = [&](uint32_t frameLen, bool sent) {
+        ifnet.bytes += frameLen; // IONetworkInterface::if_output()
+        const OpdIfOutputStat d = opd_if_output_stat(sent);
+        ifnet.packets += d.packets;
+        ifnet.bytes += d.bytes;
+        ifnet.errors += d.errors;
+    };
+    sendFrame(1514u, true);
+    sendFrame(86u, true);
+    assert(ifnet.packets == 2u && ifnet.bytes == 1514u + 86u && ifnet.errors == 0u);
+    sendFrame(1514u, false); // a dropped frame is an error, not a packet
+    assert(ifnet.packets == 2u && ifnet.bytes == 1514u + 86u + 1514u && ifnet.errors == 1u);
+}
+
 static void testWifiDiagAndVrmAgg() {
     // 1. Multi-client RPMh VRM max-aggregator (BT vs Wi-Fi shared rails: S2D_E0 / S4F_E0 / S4D_E0)
     OpdVrmAggregator agg = {};
@@ -2720,6 +2739,7 @@ int main() {
     testWpa3SaePmfAndHe160();
     testWifiFirstFault();
     testWifiDiagAndVrmAgg();
+    testIfOutputCountsEachByteOnce();
     std::printf("PASS: real-source Mac host suite (CE/HTC/WMI 13 cmds + DP/HTT + REO-ADDBA + WPA2/WPA3-SAE/PMF + HE160 + Apple80211 26C5035r + first fault + SSR/AWDL + WPSS boot/restart/WLFW) 100%% GREEN!\n");
     return 0;
 }

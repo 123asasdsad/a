@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Zero-XNU-dependency shared helpers for OPD2515 Wi-Fi / RPMh diagnostics & concurrency.
-// Included directly by kernel drivers (Opd2515Rproc, Opd2515Stage6, Opd2515Wifi, Opd2515WifiNet)
+// Included directly by kernel drivers (Opd2515Rproc, Opd2515Stage6, Opd2515Wifi, Opd2515WifiNet, Opd2515WifiAwdl)
 // and Gate C Mac host unit tests (tests/wifi_host_test.cpp).
 #pragma once
 
@@ -394,6 +394,24 @@ typedef struct {
     uint8_t  fwReadyInd;
     uint8_t  dlBound;
 } OpdStage6WifiDiag;
+
+// ---- 6. en0 / awdl0 ifnet output counters (WifiNet, WifiAwdl) ----
+// What the driver adds with ifnet_stat_increment_out() for one frame. Both interfaces use IONetworkInterface's
+// push output model, and if_output() runs before outputPacket() for every frame. if_output() adds the frame's
+// length to the byte count, and its packet and error counts are the deltas of the controller's IONetworkStats
+// outputPackets and outputErrors, which these drivers never write, so they are 0
+// (IONetworkingFamily IONetworkInterface.cpp: if_output() lines 1523-1526, fetchDriverOutputStats() lines
+// 2608-2623). So the driver adds the packet, or the error, and no bytes.
+typedef struct {
+    uint32_t packets;
+    uint32_t bytes;
+    uint32_t errors;
+} OpdIfOutputStat;
+
+static inline OpdIfOutputStat opd_if_output_stat(bool sent) {
+    OpdIfOutputStat s = { sent ? 1u : 0u, 0u, sent ? 0u : 1u };
+    return s;
+}
 
 #ifdef __cplusplus
 }
