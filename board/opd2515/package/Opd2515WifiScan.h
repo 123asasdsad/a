@@ -163,6 +163,20 @@ inline int selectBssEvictionSlot(const Opd2515WifiBss *aps, uint32_t count,
     return bestStale >= 0 ? bestStale : bestFresh; // -1 if every slot is protected.
 }
 
+// Dequeue clears pending. A later JOIN changes the generation even if there
+// is no explicit disconnect while the station is still scanning.
+inline bool joinRequestCurrent(uint32_t gen) {
+    return gen != 0u && gen == opd2515_wifi_get_queued_join_gen() && !opd2515_wifi_teardown_pending();
+}
+
+template <typename Poll, typename Stop>
+inline bool waitForDirectedJoinScan(uint32_t gen, const volatile bool &active, Poll poll, Stop stop) {
+    for (uint32_t ms = 0; ms < 4500u && active && joinRequestCurrent(gen); ms += 5u) poll(5u);
+    if (active) stop(500u);
+    // Completion and STOP_SCAN can both drain events after the last poll.
+    return joinRequestCurrent(gen);
+}
+
 // A non-null target pins the BSSID, including when a directed scan is needed.
 inline int selectJoinBss(const Opd2515WifiBss *aps, uint32_t count, const uint8_t *ssid,
                          uint8_t ssidLen, const uint8_t *target, uint64_t nowMs) {

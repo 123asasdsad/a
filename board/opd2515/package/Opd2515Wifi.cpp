@@ -5769,19 +5769,19 @@ void wifiDoConnect(const PendingConnectReq &req) {
 
     int bestIdx = findMatchingAp();
     if (bestIdx < 0) {
+        if (!opd2515_a80211::joinRequestCurrent(req.gen)) return failEarly();
         sm8845_usbcon_printf("[wifi] JOIN: no fresh match hasBssid=%u, trying directed scan\r\n",
                              req.hasBssid ? 1u : 0u);
         if (wifiStartScanHw(req.ssid, req.ssidLen, nullptr, 0u)) {
-            for (uint32_t ms = 0; ms < 4500u && gWifi.scanActive; ms += 5u) {
-                wmiDrainEvents(16u, false);
-                IOSleep(5);
-            }
-            if (gWifi.scanActive) wifiStopActiveScan(500u);
+            if (!opd2515_a80211::waitForDirectedJoinScan(req.gen, gWifi.scanActive,
+                    [](uint32_t ms) { wmiDrainEvents(16u, false); IOSleep(ms); },
+                    [](uint32_t ms) { wifiStopActiveScan(ms); })) return failEarly();
         }
         bestIdx = findMatchingAp();
     }
 
     if (bestIdx < 0) {
+        if (!opd2515_a80211::joinRequestCurrent(req.gen)) return failEarly();
         sm8845_usbcon_printf("[wifi] JOIN: NOT_FOUND hasBssid=%u cached=%u\r\n",
                              req.hasBssid ? 1u : 0u, gWifi.numAps);
         opd_wifi_diag_push(&gWifi.diagRing, OPD_JSTG_NOT_FOUND, static_cast<uint16_t>(gWifi.numAps),
@@ -5840,6 +5840,8 @@ void wifiDoConnect(const PendingConnectReq &req) {
         gWifi.peerCreateStatus = 0xffu;
         uint8_t pbuf[0x2cu];
         buildWmiPeerCreateCmd(pbuf, 0u, gWifi.connBssid, 0u);
+        // Matching and key setup can outlive the request that started them.
+        if (!opd2515_a80211::joinRequestCurrent(req.gen)) return failEarly();
         if (!wmiSendCmd(kWmiCmdPeerCreate, pbuf, sizeof(pbuf))) {
             failStage = OPD_JSTG_PEER_CREATE; failStatus = 0xfffdu; failRes = OPD_WIFI_RES_FAIL;
             goto fail_join;

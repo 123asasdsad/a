@@ -1918,6 +1918,54 @@ static void testDisconnectOrdering() {
     runQueueStep();
     assert(started == "BCD" && !opd2515_wifi_has_pending_connect());
 }
+
+// #185 covers cancellation before dequeue. While SCANNING (< AUTH), SET 20
+// can also replace a dequeued join without first requesting a disconnect.
+static void testDirectedJoinCancellation() {
+    enum class At { During, Completion, Stop };
+    struct Request { bool disconnect; bool replace; };
+    const Request actions[] = {{false, false}, {true, false}, {false, true}, {true, true}};
+    for (At at : {At::During, At::Completion, At::Stop}) {
+        for (auto action : actions) {
+            started.clear();
+            queueJoin('A');
+            runQueueStep();
+            const uint32_t gen = gWifi.activeConnReq.gen;
+            assert(started == "A" && joinRequestCurrent(gen));
+            auto inject = [&] {
+                assert(!gWifi.mutex);
+                if (action.disconnect) opd2515_wifi_req_disconnect();
+                if (action.replace) queueJoin('B');
+            };
+            unsigned polls = 0, stops = 0;
+            gWifi.scanActive = true;
+            const bool current = waitForDirectedJoinScan(gen, gWifi.scanActive,
+                [&](uint32_t ms) {
+                    assert(ms == 5 && !gWifi.mutex);
+                    ++polls;
+                    if (at == At::Completion) gWifi.scanActive = false;
+                    if (polls == 1 && at != At::Stop) inject();
+                },
+                [&](uint32_t ms) {
+                    assert(ms == 500 && !gWifi.mutex);
+                    ++stops;
+                    if (at == At::Stop) inject();
+                    gWifi.scanActive = false;
+                });
+            const bool cancelled = action.disconnect || action.replace;
+            const bool early = at == At::Completion || (at == At::During && cancelled);
+            assert(current == !cancelled);
+            assert(polls == (early ? 1u : 900u));
+            assert(stops == (at == At::Completion ? 0u : 1u));
+            assert(!gWifi.scanActive);
+            assert(opd2515_wifi_has_pending_connect() == action.replace);
+            assert(opd2515_wifi_teardown_pending() == action.disconnect);
+            runQueueStep();
+            assert(started == (action.replace ? "AB" : "A"));
+            assert(!opd2515_wifi_has_pending_connect() && !opd2515_wifi_teardown_pending());
+        }
+    }
+}
 } // namespace wifi_queue_test
 
 static void testJoinBssSelection() {
@@ -2696,6 +2744,7 @@ void testWifiSuspendCommands() {
 int main() {
     testWifiSuspendCommands();
     wifi_queue_test::testDisconnectOrdering();
+    wifi_queue_test::testDirectedJoinCancellation();
     testJoinBssSelection();
     testHotspotScanCacheAndQueue();
     testBootAndRestartTickets();
