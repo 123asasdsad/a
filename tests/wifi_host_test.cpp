@@ -1875,6 +1875,7 @@ struct WifiQueueFixture {
     IOLock mutex = false;
     IOLock *lock = &mutex;
     bool vdevCreated = true, dpReady = true, scanActive = false;
+    bool vdevUp = false, peerCreated = false, vdevStarted = false;
     bool pendDisconnect = false, pendAbortScan = false;
     uint32_t nextConnGen = 0, queuedConnGen = 0, activeConnGen = 0, doneConnGen = 0;
     uint32_t connDoneSeq = 0, staState = OPD_STA_IDLE;
@@ -1955,6 +1956,40 @@ static void testRetiringLinkLoss() {
         assert(gNet.down == (waiting ? 0u : 1u));
         assert(gNet.assoc == (scenario == Recovery ? 1u : 0u));
         if (scenario == Manual) assert(gNet.manualJoinGen == gNet.expectedJoinGen);
+        opd2515_wifi_req_disconnect();
+        runQueueStep();
+    }
+}
+
+static void testJoinDrainOwnership() {
+    enum Change { Keep, Replace, Cancel };
+    for (auto change : {Keep, Replace, Cancel}) {
+        gNet = {};
+        queueJoin('A');
+        runQueueStep();
+        const auto a = gWifi.activeConnReq.gen;
+        assert(activateJoinAfterDrain(gWifi, a, [] { assert(false); }));
+        gWifi.vdevUp = change == Keep;
+        gWifi.peerCreated = change == Replace;
+        gWifi.vdevStarted = change == Cancel;
+        queueJoin('B');
+        runQueueStep();
+        const auto b = gWifi.activeConnReq.gen;
+        gNet.expectedJoinGen = b;
+        gNet.joinPending = true;
+        unsigned drains = 0;
+        const bool activated = activateJoinAfterDrain(gWifi, b, [&] {
+            ++drains;
+            onLinkLost(1);  // A's callback must not consume B's waiter.
+            assert(gNet.joinPending && !gNet.assoc && !gNet.down);
+            assert(opd2515_wifi_get_active_join_gen() == a);
+            if (change == Replace) queueJoin('C');
+            if (change == Cancel) opd2515_wifi_req_disconnect();
+        });
+        assert(drains == 1 && activated == (change == Keep));
+        assert(opd2515_wifi_get_active_join_gen() == (activated ? b : a));
+        assert(opd2515_wifi_has_pending_connect() == (change == Replace));
+        gWifi.vdevUp = gWifi.peerCreated = gWifi.vdevStarted = false;
         opd2515_wifi_req_disconnect();
         runQueueStep();
     }
@@ -3109,6 +3144,7 @@ int main() {
     wifi_queue_test::testIntermediateJoinOwnership();
     wifi_queue_test::testPreparedJoinIdentity();
     wifi_queue_test::testRetiringLinkLoss();
+    wifi_queue_test::testJoinDrainOwnership();
     wifi_queue_test::testSerialLeaveOrdering();
     wifi_queue_test::testSerialCancelQuery();
     wifi_queue_test::testRealCompletionAndManualJoin();

@@ -177,6 +177,14 @@ inline bool hasJoinOwner(uint32_t expected, uint32_t manual, bool pending) {
     return (pending || manual == expected) && joinRequestCurrent(expected);
 }
 
+template <typename Station, typename Disconnect>
+inline bool activateJoinAfterDrain(Station &sta, uint32_t gen, Disconnect disconnect) {
+    if (sta.vdevUp || sta.peerCreated || sta.vdevStarted) (void)disconnect();
+    if (!joinRequestCurrent(gen)) return false;
+    __atomic_store_n(&sta.activeConnGen, gen, __ATOMIC_RELEASE);
+    return true;
+}
+
 template <typename Poll, typename Stop>
 inline bool waitForDirectedJoinScan(uint32_t gen, const volatile bool &active, Poll poll, Stop stop) {
     for (uint32_t ms = 0; ms < 4500u && active && joinRequestCurrent(gen); ms += 5u) poll(5u);

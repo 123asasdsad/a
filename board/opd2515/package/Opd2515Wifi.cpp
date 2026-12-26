@@ -5703,11 +5703,11 @@ void wifiDoConnect(const PendingConnectReq &req) {
     if (gWifi.scanActive) {
         wifiStopActiveScan(800u);
     }
-    const bool replacingLink = gWifi.vdevUp || gWifi.peerCreated || gWifi.vdevStarted;
-    // Draining the departing link can run callbacks for its generation.
-    if (replacingLink) (void)wifiDoDisconnect();
-    if (!opd2515_a80211::joinRequestCurrent(req.gen)) return failEarly();
-    __atomic_store_n(&gWifi.activeConnGen, req.gen, __ATOMIC_RELEASE);
+    // Teardown may report link loss for the old generation or let another
+    // request supersede this one. Publish the new owner only after draining.
+    if (!opd2515_a80211::activateJoinAfterDrain(gWifi, req.gen, wifiDoDisconnect)) {
+        return failEarly();
+    }
     clearPreparedJoin(gWifi);
 
     uint64_t ageMs = 0;
