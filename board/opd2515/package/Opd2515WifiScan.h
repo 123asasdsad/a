@@ -163,10 +163,18 @@ inline int selectBssEvictionSlot(const Opd2515WifiBss *aps, uint32_t count,
     return bestStale >= 0 ? bestStale : bestFresh; // -1 if every slot is protected.
 }
 
-// Dequeue clears pending. A later JOIN changes the generation even if there
-// is no explicit disconnect while the station is still scanning.
+// Explicit cancellation clears the generation. Internal teardown also
+// toggles pendDisconnect, but it must not hide a completed join's result.
 inline bool joinRequestCurrent(uint32_t gen) {
-    return gen != 0u && gen == opd2515_wifi_get_queued_join_gen() && !opd2515_wifi_teardown_pending();
+    return gen != 0u && gen == opd2515_wifi_get_queued_join_gen();
+}
+
+inline bool acceptIntermediateJoin(uint32_t active, uint32_t expected, bool pending, bool notified) {
+    return pending && !notified && active == expected && joinRequestCurrent(active);
+}
+
+inline bool hasJoinOwner(uint32_t expected, uint32_t manual, bool pending) {
+    return (pending || manual == expected) && joinRequestCurrent(expected);
 }
 
 template <typename Poll, typename Stop>
@@ -175,6 +183,48 @@ inline bool waitForDirectedJoinScan(uint32_t gen, const volatile bool &active, P
     if (active) stop(500u);
     // Completion and STOP_SCAN can both drain events after the last poll.
     return joinRequestCurrent(gen);
+}
+
+// A rejected candidate can exit before the final generation check. Clear
+// its identity before the next lookup, including a lookup that misses.
+template <typename Station>
+inline void clearJoinIdentity(Station &sta) {
+    memset(sta.connBssid, 0, sizeof(sta.connBssid));
+    memset(sta.connSsid, 0, sizeof(sta.connSsid));
+    sta.connSsidLen = 0u;
+    sta.connFreqMhz = 0u;
+    sta.connRssiDbm = 0;
+}
+
+template <typename Station>
+inline bool discardSupersededJoin(uint32_t gen, Station &sta) {
+    if (joinRequestCurrent(gen)) return false;
+    clearJoinIdentity(sta);
+    return true;
+}
+
+// Serialized by WifiNet's ioctlLock. A stale callback cannot claim the
+// next serial request, even when generation numbers wrap past zero.
+inline bool takeManualJoin(uint32_t &owner, uint32_t done) {
+    if (!done || done != owner) return false;
+    owner = 0;
+    return true;
+}
+
+struct ManualJoin {
+    uint32_t gen = 0;
+    int result = -1;
+    uint32_t state = OPD_STA_IDLE;
+};
+
+template <typename Read, typename Sleep>
+inline ManualJoin waitForManualJoin(uint32_t gen, Read read, Sleep sleep) {
+    for (uint32_t ms = 0; ; ms += 50u) {
+        const auto snapshot = read();
+        if (snapshot.gen != gen) return {};
+        if (snapshot.result >= 0 || ms >= 12000u) return snapshot;
+        sleep(50u);
+    }
 }
 
 // A non-null target pins the BSSID, including when a directed scan is needed.
