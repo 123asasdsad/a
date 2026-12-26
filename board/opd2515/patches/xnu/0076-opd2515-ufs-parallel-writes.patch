@@ -1,10 +1,10 @@
 # One write has up to four commands of 256 KB on their way instead of one.
 #
 # The call still returns only when all of them are done, so the order the disk above relies on is the same: pages first, then
-# the bits that name them, then SYNCHRONIZE CACHE. A piece that came back with an error is sent again; one without an answer is not.
+# the bits that name them, then SYNCHRONIZE CACHE. A piece that failed is sent again only when the device does not have it (patch 0071).
 # kern.opd_ufs_write_pipe (4; 1 = one after the other).
 diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
-index d2ade97..b41adac 100644
+index 224b627..ef0346e 100644
 --- a/bsd/dev/sm8845_ufs.c
 +++ b/bsd/dev/sm8845_ufs.c
 @@ -175,6 +175,9 @@ static uint64_t g_read_ops;
@@ -17,7 +17,7 @@ index d2ade97..b41adac 100644
  int opd_ufs_read_pipe = 4;
  SYSCTL_INT(_kern, OID_AUTO, opd_ufs_read_pipe, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd_ufs_read_pipe, 0,
      "commands one read may have in flight, 8 at most; 1: one after the other");
-@@ -1856,28 +1859,66 @@ sm8845_ufs_write_blocks(uint64_t lba, uint32_t count, const void *src, int fua)
+@@ -2036,28 +2039,67 @@ sm8845_ufs_write_blocks(uint64_t lba, uint32_t count, const void *src, int fua)
  	if (lba < g_data_win_first || lba >= g_data_win_last || count > g_data_win_last - lba) {
  		return -1;
  	}
@@ -36,7 +36,7 @@ index d2ade97..b41adac 100644
 -		put_be32(cdb + 10, chunk);
 -		make_write_cmd(&c, cdb, chunk * BLOCK_SIZE);
 -		const char *err = run_cmd_slot(&c, NULL, in + (size_t)done * BLOCK_SIZE, resp, 5000000ULL);
-+		uint32_t slot, blocks;
++		uint32_t slot, blocks, gen;
 +		uint64_t t0, lba;
 +		const uint8_t *src;
 +	} p[READ_PIPE_MAX];
@@ -68,6 +68,7 @@ index d2ade97..b41adac 100644
 +			} else if (busy) {
 +				stall = true;
 +			} else {
++				q->gen = g_slot_gen[q->slot];
 +				++sent;
 +				done += q->blocks;
 +			}
@@ -79,7 +80,7 @@ index d2ade97..b41adac 100644
 +		uint8_t resp[64];
 +		bool timed_out = false;
 +		const char *err = ufs_finish(&q->c, q->slot, q->t0, NULL, resp, 5000000ULL, &timed_out);
-+		if (err != NULL && !timed_out && rc == 0 && opd_ufs_recover != 0) {     /* answered with an error: sent again; without an answer it may still be carried out */
++		if (err != NULL && rc == 0 && opd_ufs_recover != 0 && opd_ufs_send_again(false, true, 0x8au, ufs_failed_how(&q->c, err, timed_out, q->gen), 0u)) {
 +			__atomic_fetch_add(&opd_ufs_retries, 1ULL, __ATOMIC_RELAXED);
 +			err = run_cmd_slot_inner(&q->c, NULL, q->src, resp, 5000000ULL);
 +		}

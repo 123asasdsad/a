@@ -108,19 +108,48 @@ class UfsDriverSimTests(unittest.TestCase):
         self.assertRegex(self.run_sim("plain", log=True), r"link snapshot: attributes (0x1ffffff) of \1, peer 0x3, gear 4/4 mode 0x11")
 
     def test_controller_that_stops_answering(self) -> None:
-        self.run_sim("silent")
-        self.run_sim("silent_sync")
+        # Writes with force unit access leave nothing in the cache of the device, so a reset costs nothing.
+        for cache in ((), ("lose-cache",)):
+            self.run_sim("silent", "fua", *cache)
+            self.run_sim("silent_sync", "fua", *cache)
 
     def test_resets_under_load_lose_nothing(self) -> None:
-        self.run_sim("resets")
+        self.run_sim("resets", "fua", "lose-cache")
 
     def test_resets_of_others_do_not_count(self) -> None:
-        self.run_sim("bystander", "opd-ufs-coh=0")
+        self.run_sim("bystander", "fua", "opd-ufs-coh=0")
 
     def test_one_reset_is_enough_for_all(self) -> None:
-        self.run_sim("one_reset")
+        self.run_sim("one_reset", "fua")
         for depth in ("16", "32"):              # 32: all that the controller has; one is kept for the reset
-            self.run_sim("silent_more", f"ufs-qd={depth}", "opd-ufs-coh=0")
+            self.run_sim("silent_more", "fua", f"ufs-qd={depth}", "opd-ufs-coh=0")
+
+    def test_writes_stop_when_the_cache_may_be_lost(self) -> None:
+        # The device reports a reset (UNIT ATTENTION) while its cache may hold a write that was reported as done and that no SYNCHRONIZE CACHE
+        # covered, or a command that may have taken that report ends without an answer that can be read. The driver cannot know whether a chip
+        # keeps its cache over a reset: lose-cache is one that does not, and there every SYNC that says done is checked against the flash.
+        # Either way no SYNCHRONIZE CACHE may say done after it, and writing stops.
+        for cache in (("lose-cache",), ()):
+            for scenario in ("silent_sync", "lost_cache", "device_reset", "late_attention", "piece_attention", "sync_overtaken", "quiet_reset",
+                             "sync_late_answer", "ua_ocs", "late_fua"):
+                self.run_sim(scenario, *cache)
+            for proof in ((), ("opd-ufs-coh=0",)):     # with and without patch 0078
+                self.run_sim("sync_race", *proof, *cache)
+                self.run_sim("ua_lost", "no-attention", *proof, *cache)
+            self.run_sim("write_back", *cache)  # writes and SYNCs under resets: writing stops if one came while the cache held such a write
+
+    def test_writes_go_on_when_nothing_reported_as_done_was_lost(self) -> None:
+        # With patch 0078 (whose proofs are made first: its own writes would take the answers) and without it (opd-ufs-coh=0).
+        for cache in (("lose-cache",), ()):
+            for proof in ((), ("opd-ufs-coh=0",)):
+                self.run_sim("synced_attention", *proof, *cache)  # all of it was synced; the write that gets the UNIT ATTENTION is sent again
+                self.run_sim("late_write", *proof, *cache)        # a write answered after the UNIT ATTENTION is sent again, not counted as done
+            self.run_sim("quiet_reset", "no-attention", *cache)   # a reset of the controller alone: the cache of the device is as it was
+            self.run_sim("syncs_crossed", *cache)                 # two SYNCs at once, the first answered last
+
+    def test_write_the_device_may_still_hold_is_not_sent_again(self) -> None:
+        # After the reset the device does not report one of its own: it may still have the write, and carry it out after a newer one.
+        self.run_sim("open_reset", "no-attention")
 
     def test_a_reset_keeps_the_settings(self) -> None:
         self.run_sim("keeps", "opd-ufs-wb=0")
@@ -136,13 +165,13 @@ class UfsDriverSimTests(unittest.TestCase):
 
     def test_waiting_as_before(self) -> None:
         for scenario in ("plain", "errors", "resets"):
-            self.run_sim(scenario, "opd_ufs_no_early_poll=0", "opd_ufs_spin_us=0")
+            self.run_sim(scenario, *(("fua",) if scenario == "resets" else ()), "opd_ufs_no_early_poll=0", "opd_ufs_spin_us=0")
 
     def test_one_read_has_several_commands_on_their_way(self) -> None:
         self.run_sim("parallel")
         for depth in ("1", "8"):
             self.run_sim("errors", f"opd_ufs_read_pipe={depth}")
-        self.run_sim("resets", "ufs-qd=4")
+        self.run_sim("resets", "fua", "ufs-qd=4")
 
     def test_kernel_and_package_agree_on_a_run(self) -> None:
         def members(text: str) -> list[str]:
@@ -169,7 +198,7 @@ class UfsDriverSimTests(unittest.TestCase):
         self.run_sim("no_stop")
         self.run_sim("no_clear", "opd_ufs_recover=0")
         for scenario in ("plain", "errors", "resets"):
-            self.run_sim(scenario, "opd_ufs_direct=0")
+            self.run_sim(scenario, *(("fua",) if scenario == "resets" else ()), "opd_ufs_direct=0")
 
     def test_coherent_only_when_it_is_true(self) -> None:
         self.run_sim("coherent")
@@ -207,7 +236,7 @@ class UfsDriverSimTests(unittest.TestCase):
     def test_transfers_from_a_list_of_pages(self) -> None:
         for controller in ((), ("plain-controller",)):
             for scenario in ("pages", "errors_pages", "resets_pages"):
-                self.run_sim(scenario, *controller)
+                self.run_sim(scenario, *(("fua",) if scenario == "resets_pages" else ()), *controller)
         self.run_sim("silent_pages", "opd_ufs_recover=0")
 
 

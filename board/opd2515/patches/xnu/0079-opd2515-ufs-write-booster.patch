@@ -5,7 +5,7 @@
 # SYNCHRONIZE CACHE promises does not change. A reset of the controller clears the flags; the next write sets them again.
 # opd-ufs-wb=0 leaves them alone; kern.opd_ufs_wb=0 clears them.
 diff --git a/bsd/dev/opd2515_ufs_queue.h b/bsd/dev/opd2515_ufs_queue.h
-index cdb23b6..2a67aa0 100644
+index 021582e..61bead6 100644
 --- a/bsd/dev/opd2515_ufs_queue.h
 +++ b/bsd/dev/opd2515_ufs_queue.h
 @@ -236,9 +236,15 @@ static inline bool opd_ufs_permitted(const uint8_t u[32], uint32_t dw0,
@@ -28,7 +28,7 @@ index cdb23b6..2a67aa0 100644
  
      if (u[0] != 0x01u || u[3] != (uint8_t)slot) {
 diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
-index 7bceafd..32177b9 100644
+index a01d74f..b635c76 100644
 --- a/bsd/dev/sm8845_ufs.c
 +++ b/bsd/dev/sm8845_ufs.c
 @@ -13,7 +13,8 @@
@@ -49,7 +49,7 @@ index 7bceafd..32177b9 100644
  int opd_ufs_coherent;               /* kern.opd_ufs_coherent: 1 = through the processors' caches, < 0 = where switching it on failed */
  static int opd_ufs_coherent_writes; /* kern.opd_ufs_coherent_writes: 1 = the data of writes too, 0 = not seen yet, -1 = no */
  static uint32_t g_coh_writes_seen;  /* how many writes have shown it */
-@@ -353,6 +355,25 @@ make_query_read_attr(struct ufs_cmd *c, uint8_t idn)
+@@ -381,6 +383,25 @@ make_query_read_attr(struct ufs_cmd *c, uint8_t idn)
  	c->query = true;
  }
  
@@ -75,9 +75,9 @@ index 7bceafd..32177b9 100644
  static void
  make_cmd(struct ufs_cmd *c, uint8_t lun, const uint8_t *cdb, unsigned cdb_len, uint32_t length)
  {
-@@ -1313,6 +1334,9 @@ ufs_recover(uint32_t gen, const char *reason)
- 	sm8845_usbcon_printf("[ufs] controller reset (%s): %s, %u turn(s), %llu ms, requests lost %#x\r\n", reason, err == NULL ? "ok" : err, turn,
- 	    (now_us() - t0) / 1000ULL, lost);
+@@ -1496,6 +1517,9 @@ ufs_recover(uint32_t gen, const char *reason)
+ 	sm8845_usbcon_printf("[ufs] controller reset (%s): %s, %u turn(s), %llu ms, requests lost %#x, device reset %d, cache lost %d\r\n", reason,
+ 	    err == NULL ? "ok" : err, turn, (now_us() - t0) / 1000ULL, lost, device_reset, opd_ufs_cache_lost);
  	lck_mtx_unlock(&g_reset_mtx);
 +	if (err == NULL && opd_ufs_wb == 1) {
 +		opd_ufs_wb = 2;         /* the device forgot its write buffer setting; asked for again once, by the next writer */
@@ -85,7 +85,7 @@ index 7bceafd..32177b9 100644
  	return err == NULL ? 1 : 0;
  }
  
-@@ -1549,6 +1573,53 @@ read_runs_lun0(const struct sm8845_ufs_run *runs, uint32_t count)
+@@ -1732,6 +1756,53 @@ read_runs_lun0(const struct sm8845_ufs_run *runs, uint32_t count)
  	return rc;
  }
  
@@ -139,7 +139,7 @@ index 7bceafd..32177b9 100644
  /*
   * The controller in the coherence domain ("dma-coherent" in the device tree). The boot firmware leaves its stream on a context bank with the
   * translation off but with the attributes write back, inner shareable, so that the interconnect looks into the caches and the maintenance
-@@ -2061,11 +2132,15 @@ ufs_probe_thread(__unused void *arg, __unused wait_result_t wr_)
+@@ -2251,11 +2322,15 @@ ufs_probe_thread(__unused void *arg, __unused wait_result_t wr_)
  		    ms, g_qd, (lun0_blocks * BLOCK_SIZE) >> 20);
  	}
  	lck_mtx_unlock(&ufs_mtx);
@@ -156,7 +156,7 @@ index 7bceafd..32177b9 100644
  	thread_terminate(current_thread());
  }
  
-@@ -2192,6 +2267,9 @@ sm8845_ufs_write_blocks(uint64_t lba, uint32_t count, const void *src, int fua)
+@@ -2382,6 +2457,9 @@ sm8845_ufs_write_blocks(uint64_t lba, uint32_t count, const void *src, int fua)
  {
  	const uint8_t *in = (const uint8_t *)src;
  	uint32_t done = 0u;

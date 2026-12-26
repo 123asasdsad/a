@@ -1,18 +1,22 @@
-# A storage controller that no longer answers is reset, and the requests it had are sent again.
+# A storage controller that no longer answers is reset, and the requests it had are sent again where that is safe.
 #
 # Before: a request without an answer cost its slot for good, and after four of them the disk was gone until the restart.
 # Now, as Linux does in ufshcd_reset_and_restore(): controller off and on, link start, the settings of the snapshot, power mode
-# change, NOP, fDeviceInit, TEST UNIT READY. The requests that were on their way end with "not done" and their callers send them
-# again (patch 0071). Up to five turns, then the disk is given up as before.
+# change, NOP, fDeviceInit, TEST UNIT READY. The requests that were on their way end with "not done", and their callers send them
+# again as patch 0071 says. Up to five turns, then the disk is given up as before.
 # - The requests of the reset use a slot nobody else has. One slot of the controller is always kept for it: ufs-qd=32 means 31.
 # - From the start of a reset the doorbell is not looked at any more. Stopping the list clears it, and that does not mean "done".
-# - After it the device may report the reset (UNIT ATTENTION) or be busy: TEST UNIT READY is repeated for up to five seconds.
+# - After it the device may report the reset (UNIT ATTENTION) or be busy: TEST UNIT READY is repeated for up to five seconds. Its answers
+#   go through the rule of patch 0071 for the cache of the device: the UNIT ATTENTION of a reset while that cache may hold a write that was
+#   reported as done stops all writing to LUN 0 until the restart. Whether a chip keeps its cache over this reset is not known, so it is
+#   not assumed. A TEST UNIT READY without an answer that can be read counts as one that may have carried that report.
+# - A read or SYNCHRONIZE CACHE that the reset took away is sent again. A write only when the device reported a reset of its own (POWER ON,
+#   RESET, OR BUS DEVICE RESET OCCURRED): without that report the device may still have it and carry it out after a newer write, so it fails.
 # - Not done here, unlike Linux: no ABORT TASK before the reset, and the reset line of the device (rst_n) is not touched.
 # - No reset without a complete snapshot, and none before the disk is ready.
-# - The device keeps its power, so this is not a power loss for its cache; whether every chip keeps it is not known.
 # - kern.opd_ufs_recover=0 switches this off too. kern.opd_ufs_reset counts, and writing 1 (root) makes one, for a test.
 diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
-index 6158a91..07d92c7 100644
+index 213d94b..e57534c 100644
 --- a/bsd/dev/sm8845_ufs.c
 +++ b/bsd/dev/sm8845_ufs.c
 @@ -58,6 +58,7 @@ int sm8845_ufs_esp_sync(void);
@@ -23,7 +27,7 @@ index 6158a91..07d92c7 100644
  #define REG_IS              0x20u
  #define REG_IE              0x24u
  #define REG_HCS             0x30u
-@@ -168,8 +169,18 @@ static volatile uint32_t g_ufs_read_active;
+@@ -168,8 +169,20 @@ static volatile uint32_t g_ufs_read_active;
  static void (*g_ufs_io_boost_hook)(void);
  int opd_ufs_recover = 1;
  uint64_t opd_ufs_retries;
@@ -35,15 +39,17 @@ index 6158a91..07d92c7 100644
 +static vm_offset_t g_reset_ucd;
 +static uint32_t g_resets_failed;
 +static int ufs_recover(uint32_t gen, const char *reason);
++static uint32_t g_reset_open;                   /* g_reset_gen after the last reset that the device did not report as one of its own; 0 = none */
 +/* The status still says "not done" (OCS 0xf): a reset took the request away, perhaps because of another one. */
 +static const char g_taken_away[] = "taken away by a reset";
++static const char g_reset_here[] = "controller was reset";
  SYSCTL_INT(_kern, OID_AUTO, opd_ufs_recover, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd_ufs_recover, 0,
 -    "1: a request that failed is sent again; 0: its error goes to the caller at once");
 +    "1: a request that failed is sent again, a silent controller is reset; 0: the error goes to the caller at once");
  SYSCTL_QUAD(_kern, OID_AUTO, opd_ufs_retries, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd_ufs_retries, "requests sent again after an error");
  /*
   * BUSY and TASK SET FULL: the device takes the request later. That may last, so it is waited for by the clock and not by a number of attempts, as
-@@ -445,8 +456,7 @@ sm8845_ufs_irq_handler(__unused void *ctx)
+@@ -471,8 +484,7 @@ sm8845_ufs_irq_handler(__unused void *ctx)
  		dsb_sy();
  	}
  	lck_spin_lock(&g_q_lock);
@@ -53,7 +59,7 @@ index 6158a91..07d92c7 100644
  	g_irq_count++;
  	lck_spin_unlock(&g_q_lock);
  
-@@ -535,11 +545,20 @@ ufs_submit(const struct ufs_cmd *c, const void *src, uint32_t *slot_out, uint64_
+@@ -654,11 +666,20 @@ ufs_submit(const struct ufs_cmd *c, const void *src, uint32_t *slot_out, uint64_
  	uint8_t check[32];
  	OpdUfsPolicy pol;
  
@@ -79,8 +85,8 @@ index 6158a91..07d92c7 100644
  	}
  	if (!ufs_acquire_slot(&slot, c->nop)) {
  		return "slot acquire failed (dead)";
-@@ -598,6 +617,21 @@ ufs_submit(const struct ufs_cmd *c, const void *src, uint32_t *slot_out, uint64_
- 	{
+@@ -718,6 +739,20 @@ ufs_submit(const struct ufs_cmd *c, const void *src, uint32_t *slot_out, uint64_
+ 		const bool lun0 = !c->nop && !c->query && c->upiu[2] == 0u;
  		boolean_t intr = ml_set_interrupts_enabled(FALSE);
  		lck_spin_lock(&g_q_lock);
 +		while (g_resetting) {
@@ -97,11 +103,18 @@ index 6158a91..07d92c7 100644
 +			ufs_release_slot(slot, false);
 +			return "controller marked dead after earlier timeout";
 +		}
+ 		if (lun0 && (c->write || c->upiu[16] == 0x35u) && __atomic_load_n(&opd_ufs_cache_lost, __ATOMIC_ACQUIRE) != 0) {
+ 			lck_spin_unlock(&g_q_lock);
+ 			(void)ml_set_interrupts_enabled(intr);
+@@ -727,6 +762,7 @@ ufs_submit(const struct ufs_cmd *c, const void *src, uint32_t *slot_out, uint64_
+ 		g_slot_acked[slot] = __atomic_load_n(&g_acked, __ATOMIC_SEQ_CST);
+ 		g_slot_drops[slot] = __atomic_load_n(&g_drops, __ATOMIC_SEQ_CST);
+ 		g_unread |= 1u << slot;
 +		g_slot_gen[slot] = g_reset_gen;
  		(void)opd_ufs_q_mark_inflight(&g_q, slot);
  		if (__atomic_load_n(&g_irq_enabled, __ATOMIC_ACQUIRE) == 0u) {
  			wr32(g_hc + REG_IS, IS_UTRCS);
-@@ -630,7 +664,7 @@ ufs_finish(const struct ufs_cmd *c, uint32_t slot, uint64_t t0, void *dst, uint8
+@@ -759,7 +795,7 @@ ufs_finish(const struct ufs_cmd *c, uint32_t slot, uint64_t t0, void *dst, uint8
  	for (;;) {
  		boolean_t intr = ml_set_interrupts_enabled(FALSE);
  		lck_spin_lock(&g_q_lock);
@@ -110,20 +123,21 @@ index 6158a91..07d92c7 100644
  		done = opd_ufs_q_is_done(&g_q, slot);
  		if (done) {
  			lck_spin_unlock(&g_q_lock);
-@@ -677,6 +711,12 @@ ufs_finish(const struct ufs_cmd *c, uint32_t slot, uint64_t t0, void *dst, uint8
+@@ -806,7 +842,13 @@ ufs_finish(const struct ufs_cmd *c, uint32_t slot, uint64_t t0, void *dst, uint8
  		ufs_log("TIMEOUT slot=%u diag: IS=%#x IE=%#x HCS=%#x DBR=%#x UECPA=%#x UECDL=%#x\n",
  		    slot, rd32(g_hc + REG_IS), rd32(g_hc + REG_IE), rd32(g_hc + REG_HCS),
  		    rd32(g_hc + REG_UTRLDBR), rd32(g_hc + REG_UECPA), rd32(g_hc + REG_UECDL));
 +		const int how = g_reset_slot != 0u && __atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) != 0u ? ufs_recover(g_slot_gen[slot], "no answer") : 0;
+ 		(void)ufs_looked_at(c, slot, NULL);
 +		if (how != 0) {
 +			/* the controller was stopped in between: it has forgotten the request and will not touch its memory again */
 +			ufs_release_slot(slot, false);
-+			return how == 1 ? "controller was reset" : g_taken_away;
++			return how == 1 ? g_reset_here : g_taken_away;
 +		}
  		ufs_release_slot(slot, true);
  		*timed_out = true;
  		return "slot completion timeout";
-@@ -704,7 +744,7 @@ ufs_finish(const struct ufs_cmd *c, uint32_t slot, uint64_t t0, void *dst, uint8
+@@ -836,7 +878,7 @@ ufs_finish(const struct ufs_cmd *c, uint32_t slot, uint64_t t0, void *dst, uint8
  
  	if (ocs != 0u) {
  		ufs_log("slot%u error: OCS=%#x\n", slot, ocs);
@@ -132,16 +146,41 @@ index 6158a91..07d92c7 100644
  	}
  	if (c->nop) {
  		if (local_resp[0] != 0x20 || local_resp[6] != 0) {
-@@ -730,7 +770,7 @@ ufs_finish(const struct ufs_cmd *c, uint32_t slot, uint64_t t0, void *dst, uint8
+@@ -872,19 +914,29 @@ ufs_finish(const struct ufs_cmd *c, uint32_t slot, uint64_t t0, void *dst, uint8
+ 	return c->upiu[16] == 0x35u && c->upiu[2] == 0u ? ufs_synced(sent.acked) : NULL;
+ }
+ 
+-/* How a request that failed ended (opd_ufs_send_again()). */
++/*
++ * How a request that failed ended (opd_ufs_send_again()); sent: g_reset_gen when it went out. A reset took it away: the controller has forgotten
++ * it, and so has the device if it reported a reset of its own. A write that a device without that report may still have is not sent again.
++ * The report proves that the device will not carry out the write later: the first command of LUN 0 the device takes after a reset gets the
++ * report (UNIT ATTENTION), so none had reached it after the reset that TEST UNIT READY learns of, and that reset ended every command the device
++ * had before it (SAM-5: a hard reset or logical unit reset clears the task set).
++ */
+ static int
+-ufs_failed_how(const char *err, bool timed_out)
++ufs_failed_how(const struct ufs_cmd *c, const char *err, bool timed_out, uint32_t sent)
+ {
+ 	if (timed_out) {
+ 		return OPD_UFS_NO_ANSWER;
+ 	}
++	if (err == g_taken_away || err == g_reset_here) {
++		return !c->write || __atomic_load_n(&g_reset_open, __ATOMIC_ACQUIRE) <= sent ? OPD_UFS_GONE : OPD_UFS_NO_ANSWER;
++	}
+ 	return err == g_busy ? OPD_UFS_BUSY : err == g_attention || err == g_across_reset ? OPD_UFS_GONE : OPD_UFS_ERROR;
+ }
+ 
  /*
-  * A finished request that reported an error (unit attention, for one) is sent again up to three times, and a device that is busy is asked again
-  * for half a minute; one without an answer is sent again only when it is a read. SYNCHRONIZE CACHE too: it may be done twice, and one that
-- * failed stops all writing to the Data disk until the restart.
-+ * failed or that a reset took away stops all writing to the Data disk until the restart.
+- * A request that failed is sent again as opd_ufs_send_again() says, up to three times; a device that is busy is asked again for half a minute.
+- * A WRITE or SYNCHRONIZE CACHE that fails stops all writing to the Data disk until the restart (RamBlock).
++ * A request that failed is sent again as opd_ufs_send_again() says, up to three times; a device that is busy is asked again for half a minute,
++ * and a request that the reset of somebody else took away does not count. A WRITE or SYNCHRONIZE CACHE that fails stops all writing to the
++ * Data disk until the restart (RamBlock).
   */
  static const char *
  run_cmd_slot_inner(const struct ufs_cmd *c, void *dst, const void *src, uint8_t *resp, uint64_t timeout_us)
-@@ -738,7 +778,7 @@ run_cmd_slot_inner(const struct ufs_cmd *c, void *dst, const void *src, uint8_t
+@@ -892,7 +944,7 @@ run_cmd_slot_inner(const struct ufs_cmd *c, void *dst, const void *src, uint8_t
  	const char *err = NULL;
  	const uint8_t scsi_op = (c->nop || c->query) ? 0u : c->upiu[16];
  	const uint64_t began = now_us();
@@ -150,10 +189,18 @@ index 6158a91..07d92c7 100644
  	for (;;) {
  		uint32_t slot = 0u;
  		uint64_t t0 = 0ULL;
-@@ -757,7 +797,9 @@ run_cmd_slot_inner(const struct ufs_cmd *c, void *dst, const void *src, uint8_t
+@@ -906,13 +958,16 @@ run_cmd_slot_inner(const struct ufs_cmd *c, void *dst, const void *src, uint8_t
+ 		if (err != NULL) {
+ 			return err;     /* refused or no controller: nothing was sent */
+ 		}
++		const uint32_t sent = g_slot_gen[slot];
+ 		err = ufs_finish(c, slot, t0, dst, resp, timeout_us, &timed_out);
+-		const int how = ufs_failed_how(err, timed_out);
++		const int how = ufs_failed_how(c, err, timed_out, sent);
+ 		if (err == NULL || opd_ufs_recover == 0 || __atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0u || !opd_ufs_send_again(c->read, c->write, scsi_op, how, turn)) {
  			return err;
  		}
- 		const bool busy = err == g_busy && now_us() - began < UFS_BUSY_US;
+ 		const bool busy = how == OPD_UFS_BUSY && now_us() - began < UFS_BUSY_US;
 -		if (!busy && ++turn == 4u) {
 +		if (err == g_taken_away && spared < 8u) {
 +			++spared;               /* not its fault, so it does not count; Linux does the same (DID_REQUEUE) */
@@ -161,7 +208,7 @@ index 6158a91..07d92c7 100644
  			ufs_log("request failed (%s), given up\n", err);
  			return err;
  		}
-@@ -791,6 +833,7 @@ run_cmd_slot(const struct ufs_cmd *c, void *dst, const void *src, uint8_t *resp,
+@@ -946,6 +1001,7 @@ run_cmd_slot(const struct ufs_cmd *c, void *dst, const void *src, uint8_t *resp,
  #define UIC_DME_PEER_GET    0x03u
  #define ATTR_TX_GEAR        0x1568u
  #define ATTR_RX_GEAR        0x1583u
@@ -169,7 +216,7 @@ index 6158a91..07d92c7 100644
  #define ATTR_PWR_MODE       0x1571u
  
  static const uint16_t g_vendor_reg[] = { 0xc0, 0xc4, 0xd0, 0xd8, 0xdc, 0xe0, 0xf8, 0xfc, 0x284c };
-@@ -800,7 +843,7 @@ static const struct { uint16_t id; uint8_t phase; } g_attr[] = {
+@@ -955,7 +1011,7 @@ static const struct { uint16_t id; uint8_t phase; } g_attr[] = {
  	{ 0x15a8, 1 }, { 0x15a7, 1 },
  	{ ATTR_TX_GEAR, 2 }, { ATTR_RX_GEAR, 2 }, { 0x1560, 2 }, { 0x1580, 2 }, { 0x1569, 2 }, { 0x1584, 2 }, { 0x156a, 2 },
  	{ 0x15b0, 2 }, { 0x15b1, 2 }, { 0x15b2, 2 }, { 0x15b3, 2 }, { 0x15b4, 2 }, { 0x15b5, 2 },
@@ -178,7 +225,7 @@ index 6158a91..07d92c7 100644
  static const uint16_t g_peer_attr[] = { 0x15a8, 0x15a7 };
  #define COUNT(a) ((uint32_t)(sizeof(a) / sizeof((a)[0])))
  
-@@ -875,6 +918,280 @@ ufs_link_snapshot(void)
+@@ -1030,6 +1086,292 @@ ufs_link_snapshot(void)
  	    g_link.vendor[2], g_link.vendor[3], g_link.vendor[4], g_link.vendor[5], g_link.vendor[6], g_link.vendor[7], g_link.vendor[8]);
  }
  
@@ -265,9 +312,9 @@ index 6158a91..07d92c7 100644
 +	return true;
 +}
 +
-+/* NULL = the link and the device are back. */
++/* NULL = the link and the device are back. *device_reset: the device reported a reset of its own. */
 +static const char *
-+host_reset_once(void)
++host_reset_once(bool *device_reset)
 +{
 +	struct ufs_cmd c;
 +	uint8_t resp[64];
@@ -365,6 +412,13 @@ index 6158a91..07d92c7 100644
 +	rc = 1;
 +	for (const uint64_t t0 = now_us(); rc > 0 && now_us() - t0 < 5000000ULL;) {     /* it reports the reset, and may be busy with itself */
 +		rc = reset_cmd(&c, resp, 1000000u);
++		/* that report may say that the cache is empty (patch 0071); an answer with a controller error is read when it is the command's own,
++		   and one that cannot be read may have taken the report */
++		const bool answered = rc >= 0 || (rc == -2 && resp[0] == 0x21u && resp[3] == (uint8_t)g_reset_slot);
++		if (answered) {
++			*device_reset = *device_reset || (opd_ufs_unit_attention(resp) && opd_ufs_sense(resp).asc == 0x29u);
++		}
++		ufs_note_cache(answered ? resp : NULL);
 +		if (rc > 0) {
 +			delay_for_interval(2, NSEC_PER_MSEC);
 +		}
@@ -379,6 +433,7 @@ index 6158a91..07d92c7 100644
 +{
 +	const char *err = NULL;
 +	uint32_t turn = 0u;
++	bool device_reset = false;
 +	lck_mtx_lock(&g_reset_mtx);
 +	if (g_reset_gen != gen || g_dead) {
 +		const int ok = g_dead ? 0 : 2;
@@ -399,7 +454,7 @@ index 6158a91..07d92c7 100644
 +	ufs_log("RESET (%s): IS=%#x HCS=%#x DBR=%#x UECPA=%#x UECDL=%#x\n", reason, rd32(g_hc + REG_IS), rd32(g_hc + REG_HCS), rd32(g_hc + REG_UTRLDBR),
 +	    rd32(g_hc + REG_UECPA), rd32(g_hc + REG_UECDL));
 +	for (turn = 1u; turn <= 5u; ++turn) {
-+		err = host_reset_once();
++		err = host_reset_once(&device_reset);
 +		if (err == NULL) {
 +			break;
 +		}
@@ -418,6 +473,9 @@ index 6158a91..07d92c7 100644
 +		g_resets_failed++;
 +	}
 +	g_reset_gen++;
++	if (!device_reset) {
++		g_reset_open = g_reset_gen;
++	}
 +	g_resetting = false;
 +	lck_spin_unlock(&g_q_lock);
 +	(void)ml_set_interrupts_enabled(intr);
@@ -426,9 +484,10 @@ index 6158a91..07d92c7 100644
 +	}
 +	thread_wakeup(&g_reset_gen);
 +	thread_wakeup(&g_q);
-+	ufs_log("RESET %s after %u turn(s), %llu ms, requests lost %#x\n", err == NULL ? "done" : "FAILED, storage stopped", turn, (now_us() - t0) / 1000ULL, lost);
-+	sm8845_usbcon_printf("[ufs] controller reset (%s): %s, %u turn(s), %llu ms, requests lost %#x\r\n", reason, err == NULL ? "ok" : err, turn,
-+	    (now_us() - t0) / 1000ULL, lost);
++	ufs_log("RESET %s after %u turn(s), %llu ms, requests lost %#x, device reset %d, cache lost %d\n",
++	    err == NULL ? "done" : "FAILED, storage stopped", turn, (now_us() - t0) / 1000ULL, lost, device_reset, opd_ufs_cache_lost);
++	sm8845_usbcon_printf("[ufs] controller reset (%s): %s, %u turn(s), %llu ms, requests lost %#x, device reset %d, cache lost %d\r\n", reason,
++	    err == NULL ? "ok" : err, turn, (now_us() - t0) / 1000ULL, lost, device_reset, opd_ufs_cache_lost);
 +	lck_mtx_unlock(&g_reset_mtx);
 +	return err == NULL ? 1 : 0;
 +}
@@ -459,7 +518,7 @@ index 6158a91..07d92c7 100644
  static bool
  setup_own_list(uint32_t hw_nutrs)
  {
-@@ -883,7 +1200,8 @@ setup_own_list(uint32_t hw_nutrs)
+@@ -1038,7 +1380,8 @@ setup_own_list(uint32_t hw_nutrs)
  	(void)PE_parse_boot_argn("ufs-qd", &req_qd, sizeof(req_qd));
  	if (req_qd < 1u) req_qd = 1u;
  	if (req_qd > OPD_UFS_MAX_SLOTS) req_qd = OPD_UFS_MAX_SLOTS;
@@ -469,7 +528,7 @@ index 6158a91..07d92c7 100644
  	g_qd = req_qd;
  
  	if (rd32(g_hc + REG_UTRLDBR) != 0u) {
-@@ -941,6 +1259,20 @@ setup_own_list(uint32_t hw_nutrs)
+@@ -1096,6 +1439,20 @@ setup_own_list(uint32_t hw_nutrs)
  		wr32(utrd + 24u, opd_ufs_utrd_dw6());
  		wr32(utrd + 28u, opd_ufs_utrd_dw7(0u));
  	}
@@ -490,12 +549,13 @@ index 6158a91..07d92c7 100644
  	dsb_sy();
  	opd_ufs_q_init(&g_q, g_qd);
  
-@@ -1711,6 +2043,8 @@ sm8845_ufs_dump_diag(void)
+@@ -1866,6 +2223,9 @@ sm8845_ufs_dump_diag(void)
  	    g_esp_win_set ? 1 : 0, esp_rw ? 1 : 0, esp_rem,
  	    __atomic_load_n(&g_esp_write_ops, __ATOMIC_RELAXED), __atomic_load_n(&g_esp_write_blocks, __ATOMIC_RELAXED),
  	    __atomic_load_n(&g_esp_sync_ops, __ATOMIC_RELAXED));
-+	sm8845_usbcon_printf("[ufs] recovery: on=%d possible=%d resets=%u failed=%u sent again=%llu\r\n", opd_ufs_recover,
-+	    g_reset_slot != 0u && g_link.taken ? 1 : 0, g_reset_gen, g_resets_failed, __atomic_load_n(&opd_ufs_retries, __ATOMIC_RELAXED));
++	sm8845_usbcon_printf("[ufs] recovery: on=%d possible=%d resets=%u failed=%u sent again=%llu cache lost=%d\r\n", opd_ufs_recover,
++	    g_reset_slot != 0u && g_link.taken ? 1 : 0, g_reset_gen, g_resets_failed, __atomic_load_n(&opd_ufs_retries, __ATOMIC_RELAXED),
++	    opd_ufs_cache_lost);
  }
  
  /* Read-only 8-thread concurrent 4K random IOPS + 32 MiB sequential read benchmark */

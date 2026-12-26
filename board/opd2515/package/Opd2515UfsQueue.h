@@ -417,11 +417,64 @@ static inline void opd_ufs_q_free_slot(OpdUfsQueueState *st, uint32_t slot) {
     st->cur_inflight = opd_ufs_popcount32(st->in_flight_mask);
 }
 
-/* Whether a request that failed is sent again. scsi_op: the first byte of its SCSI command, 0 when it is none. answered: the controller came back
-   with a result, or was reset; otherwise nobody knows what became of it. SYNCHRONIZE CACHE changes nothing when it is done twice. */
-static inline bool opd_ufs_send_again(bool read, bool write, uint8_t scsi_op, bool answered, uint32_t turn) {
+/* How a request that failed ended, for opd_ufs_send_again(). */
+enum {
+    OPD_UFS_NO_ANSWER = 0,  /* nobody knows what became of it: the device may still carry it out */
+    OPD_UFS_ERROR,          /* an error came back; a write may have reached the flash in part */
+    OPD_UFS_BUSY,           /* BUSY or TASK SET FULL: the device did not take it */
+    OPD_UFS_GONE            /* the device does not have it: a UNIT ATTENTION answered it, or a reset of the controller took it away and the
+                               device reported a reset of its own; or a write it answered may have been in its cache when it reported one */
+};
+
+/*
+ * Whether a request that failed is sent again. scsi_op: the first byte of its SCSI command, 0 when it is none. A read changes nothing: it is sent
+ * again after any answer, and once without one. A WRITE or SYNCHRONIZE CACHE only when the device does not have it, since one it may have carried
+ * out in part, or may still carry out, could land after a newer write. Whether the cache of the device still holds the writes it had reported as
+ * done is another question (opd_ufs_loses_cache()), and the caller's.
+ */
+static inline bool opd_ufs_send_again(bool read, bool write, uint8_t scsi_op, int how, uint32_t turn) {
     if (!read && !write && scsi_op != 0x35u) return false;
-    return answered || (read && turn == 0u);
+    if (how == OPD_UFS_BUSY || how == OPD_UFS_GONE) return true;
+    return read && (how == OPD_UFS_ERROR || turn == 0u);
+}
+
+/* The sense data of a Response UPIU with CHECK CONDITION (JESD220 10.7.2): its length at byte 32, then fixed (SPC-4 4.5.3) or descriptor
+   format (4.5.2). known: there was some. */
+typedef struct {
+    uint8_t key, asc, ascq;
+    bool deferred, known;
+} OpdUfsSense;
+
+static inline OpdUfsSense opd_ufs_sense(const uint8_t resp[64]) {
+    OpdUfsSense s = { 0u, 0u, 0u, false, false };
+    const uint32_t len = ((uint32_t)resp[32] << 8) | resp[33];
+    const uint8_t code = resp[34] & 0x7fu;
+    if (resp[0] != 0x21u || resp[7] != 0x02u) return s;
+    if ((code == 0x70u || code == 0x71u) && len >= 14u) {
+        s.key = resp[36] & 0x0fu; s.asc = resp[46]; s.ascq = resp[47]; s.deferred = code == 0x71u; s.known = true;
+    } else if ((code == 0x72u || code == 0x73u) && len >= 4u) {
+        s.key = resp[35] & 0x0fu; s.asc = resp[36]; s.ascq = resp[37]; s.deferred = code == 0x73u; s.known = true;
+    }
+    return s;
+}
+
+/* UNIT ATTENTION (SAM-5, unit attention condition): the device has not run the command. It reports a reset, for one, to the first command
+   after it. */
+static inline bool opd_ufs_unit_attention(const uint8_t resp[64]) {
+    const OpdUfsSense s = opd_ufs_sense(resp);
+    return s.known && s.key == 0x06u;
+}
+
+/*
+ * Whether an answer of LUN 0 says that writes the device had reported as done may be gone from its cache: the UNIT ATTENTION of a reset (ASC
+ * 29h, POWER ON, RESET, OR BUS DEVICE RESET OCCURRED, any qualifier: after a reset the cache may be empty, and JESD220 does not say otherwise),
+ * a deferred error (about such a write), or a CHECK CONDITION without sense data. A reset is reported with 29h before any other unit attention
+ * (SAM-5), so no other one has to stand for it; the others say that something changed, not that something was dropped (2Ah PARAMETERS CHANGED,
+ * 5Eh low power conditions, 3Fh operating conditions), and the driver itself changes nothing but the power mode, to Active.
+ */
+static inline bool opd_ufs_loses_cache(const uint8_t resp[64]) {
+    const OpdUfsSense s = opd_ufs_sense(resp);
+    return resp[0] == 0x21u && resp[7] == 0x02u && (!s.known || (s.key == 0x06u && s.asc == 0x29u) || s.deferred);
 }
 
 #ifdef __cplusplus
