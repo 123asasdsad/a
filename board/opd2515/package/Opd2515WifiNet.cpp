@@ -51,7 +51,7 @@ struct WifiNetState {
     bool linkSuppressed = false;
     bool sleeping = false;   // platform sleep: link closed, joins refused until the wake
     bool keyed = false;
-    bool assocModern = true;
+    AssocDelivery assocDelivery;
     volatile bool announceDriver = false;
     uint32_t manualJoinGen = 0u;
     volatile bool joinPending = false;
@@ -164,7 +164,7 @@ void postLinkDown(bool involuntary, int reason) {
 }
 
 void postAssocResult(bool includeAddress = true) {
-    if (gNet.assocModern) {
+    if (gNet.assocDelivery.modern()) {
         Opd2515WifiStatus st = {};
         if (includeAddress) opd2515_wifi_get_status(&st);
         memset(&gNet.assocEvTmp, 0, sizeof(gNet.assocEvTmp));
@@ -849,7 +849,7 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
             rc = opd2515_wifi_req_connect_ex(ap->ssid, static_cast<uint8_t>(ap->ssid_length),
                                              ap->bssid, passLen ? pass : nullptr, passLen, isRawPmk);
             if (rc == 0) {
-                gNet.assocModern = rq.req_len == sizeof(AssocReq27);
+                gNet.assocDelivery.begin(rq.req_len == sizeof(AssocReq27));
                 gNet.assocResult = kAssocPending;
                 gNet.linkSuppressed = false;
                 gNet.keyed = (passLen > 0u);
@@ -1057,7 +1057,7 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
             break;
         }
         case kAssociateResult:
-            rc = answerValue(rq, static_cast<uint32_t>(gNet.assocResult));
+            rc = answerValue(rq, gNet.assocDelivery.query(gNet.assocResult));
             break;
         case kSupportedChannels:
         case kHwSupportedChannels: {
@@ -1202,6 +1202,11 @@ extern "C" void opd2515_wifi_net_on_client_opened(void) {
 }
 
 #endif
+static void postSerialCancellation() {
+    gNet.assocDelivery.cancel();
+    postAssocResult(false);
+}
+
 extern "C" uint32_t opd2515_wifi_net_manual_join(const uint8_t *ssid, uint8_t ssidLen,
                                                 const char *pass, uint32_t passLen) {
     ensureLocks();
@@ -1225,7 +1230,7 @@ extern "C" uint32_t opd2515_wifi_net_manual_join(const uint8_t *ssid, uint8_t ss
     const bool notified = __atomic_exchange_n(&gNet.enterpriseAssocAccepted, false, __ATOMIC_ACQ_REL);
     if (pending && !notified) {
         gNet.assocResult = kAssocFailed;
-        postAssocResult(false);
+        postSerialCancellation();
     }
     IOLockUnlock(gNet.ioctlLock);
     return gen;
@@ -1245,7 +1250,7 @@ extern "C" void opd2515_wifi_net_on_manual_leave(void) {
     if (pending) gNet.assocResult = kAssocFailed;
     else if (gNet.assocResult == kAssocOk) gNet.assocResult = kAssocPending;
     postLinkDown(false, 3);
-    if (pending && !notified) postAssocResult(false);
+    if (pending && !notified) postSerialCancellation();
     IOLockUnlock(gNet.ioctlLock);
 }
 

@@ -1910,6 +1910,7 @@ static struct Bridge {
     OpdWifiRecovery recovery;
     bool power = true, linkSuppressed = false, joinPending = false, enterpriseAssocAccepted = false;
     uint32_t expectedJoinGen = 0, manualJoinGen = 0;
+    AssocDelivery assocDelivery;
     int assocResult = kAssocPending;
     unsigned down = 0, assoc = 0, linkUp = 0;
     bool sleeping = false;
@@ -2212,6 +2213,38 @@ static void testPreparedJoinIdentity() {
         assert(opd2515_wifi_has_pending_connect() == action.replace);
         runQueueStep();
         if (action.replace) assert(gWifi.activeConnReq.ssid[0] == 'B');
+    }
+}
+
+static void testSerialCancelQuery() {
+    const struct { int result; uint32_t query; } cases[] = {
+        {OPD_WIFI_RES_OK, kAssocOk}, {OPD_WIFI_RES_TIMEOUT, kAssocTimeout},
+        {OPD_WIFI_RES_BAD_KEY, kAssocBadKey},
+    };
+    for (bool modern : {false, true}) for (bool leave : {false, true}) for (const auto &entry : cases) {
+        gNet = {};
+        gNet.assocDelivery.begin(modern);
+        queueJoin('A');
+        gNet.expectedJoinGen = opd2515_wifi_get_queued_join_gen();
+        gNet.joinPending = true;
+        if (leave) {
+            opd2515_wifi_net_on_manual_leave();
+            runQueueStep();
+        }
+        const uint8_t id = 'B';
+        const auto b = opd2515_wifi_net_manual_join(&id, 1, nullptr, 0);
+        assert(b && gNet.assoc == 1 && gNet.assocResult == kAssocFailed);
+        runQueueStep();
+        gWifi.activeConnGen = gWifi.doneConnGen = b;
+        onConnectDone(entry.result);
+        assert(gNet.assoc == 1 && uint32_t(gNet.assocResult) == entry.query);
+        // Modern notifications carry their own value. Legacy readers may
+        // first ask after B has finished, and can read the result twice.
+        for (int i = 0; i < 2; ++i)
+            assert(gNet.assocDelivery.query(gNet.assocResult) == (modern ? entry.query : kAssocFailed));
+        gNet.assocDelivery.begin(!modern);
+        assert(gNet.assocDelivery.query(kAssocPending) == kAssocPending);
+        assert(gNet.assocDelivery.query(kAssocBadKey) == kAssocBadKey);
     }
 }
 
@@ -3077,6 +3110,7 @@ int main() {
     wifi_queue_test::testPreparedJoinIdentity();
     wifi_queue_test::testRetiringLinkLoss();
     wifi_queue_test::testSerialLeaveOrdering();
+    wifi_queue_test::testSerialCancelQuery();
     wifi_queue_test::testRealCompletionAndManualJoin();
     testJoinBssSelection();
     testHotspotScanCacheAndQueue();

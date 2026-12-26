@@ -267,6 +267,20 @@ enum AssocResultCode : int32_t {
     kAssocBadKey  = 21,
 };
 
+// A legacy association event carries no result. After a serial cancellation
+// GET 21 must still answer for that UI request, even if a serial join has
+// since completed. Only an admitted UI join replaces the delivery mode.
+class AssocDelivery {
+    enum Format : uint8_t { Modern, Legacy, CancelledLegacy } format = Modern;
+public:
+    void begin(bool useModern) { format = useModern ? Modern : Legacy; }
+    bool modern() const { return format == Modern; }
+    void cancel() { if (!modern()) format = CancelledLegacy; }
+    uint32_t query(int32_t latest) const {
+        return static_cast<uint32_t>(format == CancelledLegacy ? kAssocFailed : latest);
+    }
+};
+
 struct Apple80211Req {
     char     req_if_name[16];
     int32_t  req_type;
