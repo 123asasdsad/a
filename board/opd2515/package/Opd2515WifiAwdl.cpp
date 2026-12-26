@@ -288,11 +288,14 @@ void onAwdlRx(const uint8_t *eth, size_t len) {
     bpf_tap_in(ifp, DLT_EN10MB, m, nullptr, 0);
     mbuf_pkthdr_setheader(m, mbuf_data(m));
     mbuf_adj(m, 14);
-    if (ifnet_input(ifp, m, nullptr) != 0) {
+    const OpdIfInputStat in = opd_if_input_stat(1u, static_cast<uint32_t>(len));
+    struct ifnet_stat_increment_param stats = {};
+    stats.packets_in = in.packets;
+    stats.bytes_in = in.bytes;
+    if (ifnet_input(ifp, m, &stats) != 0) {
         gAwdlRxDrop++;
         return;
     }
-    ifnet_stat_increment_in(ifp, 1, static_cast<uint32_t>(len), 0);
     gAwdlRxCount++;
 }
 
