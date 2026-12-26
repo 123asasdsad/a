@@ -146,6 +146,7 @@ GATE_C_MACOS_EXACT = {
     "scripts/firmware_pins.py",
     "tests/test_ota_pipeline.py",
     "tests/test_opd_linkd.py",
+    "tests/corefp_shim_host_test.c",
     "board/opd2515/configs/unixnu.toml.template",
 }
 
@@ -353,6 +354,8 @@ def _path_needs_gate_c_macos(path: str) -> bool:
     ext = Path(path).suffix.lower()
     if ext in GATE_C_MACOS_EXTS:
         return True
+    if path.startswith("board/opd2515/tools/corefp-helper/"):
+        return ext in {".c", ".h", ".s", ".py"}
     if path.startswith(GATE_C_MACOS_PREFIXES):
         return ext in GATE_C_MACOS_TABLET_EXTS
     return False

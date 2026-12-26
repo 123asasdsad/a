@@ -302,6 +302,7 @@ COREFP_SHIM_TRAMP corefp_tramp_strxfrm,                   corefp_shim_strxfrm
 COREFP_SHIM_TRAMP corefp_tramp_strerror,                  corefp_shim_strerror
 COREFP_SHIM_TRAMP corefp_tramp_atoi,                      corefp_shim_atoi
 COREFP_SHIM_TRAMP corefp_tramp_atoll,                     corefp_shim_atoll
+COREFP_SHIM_TRAMP corefp_tramp_qsort,                     corefp_shim_qsort
 COREFP_VA_TRAMP   corefp_tramp_snprintf,                  corefp_shim_snprintf_va
 COREFP_SHIM_TRAMP corefp_tramp_vsnprintf,                 corefp_shim_vsnprintf
 COREFP_SHIM_TRAMP corefp_tramp_vasprintf,                 corefp_shim_vasprintf
