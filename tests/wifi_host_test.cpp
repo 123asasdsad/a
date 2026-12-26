@@ -1856,6 +1856,7 @@ static void testWifiDiagAndVrmAgg() {
 }
 
 // Run the driver's request handlers and worker queue against a ready, idle radio.
+extern "C" void opd2515_wifi_get_status(Opd2515WifiStatus *st) { *st = {}; }
 namespace wifi_queue_test {
 using IOLock = bool;
 static IOLock ioctlMutex;
@@ -1910,7 +1911,9 @@ static struct Bridge {
     bool power = true, linkSuppressed = false, joinPending = false, enterpriseAssocAccepted = false;
     uint32_t expectedJoinGen = 0, manualJoinGen = 0;
     int assocResult = kAssocPending;
-    unsigned down = 0, assoc = 0;
+    unsigned down = 0, assoc = 0, linkUp = 0;
+    bool sleeping = false;
+    uint32_t connectionId = 0u;
 } gNet;
 static void ensureLocks() {}
 static void opd_wifi_fault_note(OpdFaultEvent, int) {}
@@ -1920,7 +1923,13 @@ static void postLinkDown(bool involuntary, int) {
     if (!involuntary) assert(!opd2515_wifi_get_queued_join_gen() && opd2515_wifi_teardown_pending());
     ++gNet.down;
 }
-static void postAssocResult() { assert(ioctlMutex); ++gNet.assoc; }
+static void postAssocResult(bool = true) { assert(ioctlMutex); ++gNet.assoc; }
+
+static void sm8845_usbcon_printf(const char *, ...) {}
+static void opd_wifi_fault_note(OpdFaultEvent, uint32_t, int) {}
+static void opd2515_ethernet_wifi_speed(uint64_t) {}
+static void postEvent(uint32_t, const void *, size_t) { assert(ioctlMutex); }
+static void postLink(bool up) { assert(ioctlMutex); if (up) ++gNet.linkUp; }
 
 #include "../board/opd2515/package/Opd2515WifiNet.cpp"
 #undef OPD2515_WIFI_QUEUE_HOST_TEST
@@ -2145,27 +2154,97 @@ static void testPreparedJoinIdentity() {
         uint8_t connSsidLen = 1;
         uint16_t connFreqMhz = 5180;
         int16_t connRssiDbm = -45;
+        // Opaque occupancy markers only. No live session material.
+        uint8_t wpa2 = 1, sae = 1, saeRxState = 1, enterprisePmk[2] = {1, 1};
+        uint16_t connAid = 1;
+        bool connEnterprise = true, enterpriseMskPending = true, enterpriseMskReady = true;
+        uint8_t connAkm = 0, enterpriseMskLen = 1;
+        bool connPmf = true, connH2e = true, connHasAkmPsk = true;
+        bool connHe = true, connHe160 = true, connHasHeCap = true, connVht80 = true;
+        uint32_t connHeCap = 1, connHeOps = 1;
+        uint8_t connBwMhz = 160;
+        void checkCleared() const {
+            assert(!wpa2 && !sae && !saeRxState && !enterprisePmk[0] && !enterprisePmk[1]);
+            assert(!connAid && !connEnterprise && connAkm == opd2515_wpa2::kRsnAkmPsk);
+            assert(!enterpriseMskPending && !enterpriseMskReady && !enterpriseMskLen);
+            assert(!connPmf && !connH2e && !connHasAkmPsk);
+            assert(!connHe && !connHe160 && !connHasHeCap && !connHeCap && !connHeOps);
+            assert(connBwMhz == 20 && connVht80);
+        }
     };
-    for (bool replace : {false, true}) {
+    struct Action { bool disconnect, replace; };
+    const Action actions[] = {{true, false}, {false, true}, {true, true}};
+    for (auto action : actions) {
         queueJoin('A');
         runQueueStep();
         const uint32_t gen = gWifi.activeConnReq.gen;
         Identity sta;
-        clearJoinIdentity(sta); // Even if the previous attempt exited before the final check.
+        clearPreparedJoin(sta); // A previous attempt may have exited before the final check.
+        sta.checkCleared();
         assert(!sta.connBssid[5] && !sta.connSsid[0] && !sta.connSsidLen && !sta.connFreqMhz && !sta.connRssiDbm);
         sta = {};
         assert(!discardSupersededJoin(gen, sta));
+        assert(sta.wpa2 && sta.sae && sta.connHe && sta.connBwMhz == 160);
         assert(sta.connBssid[5] == 5 && sta.connSsid[0] == 'A' && sta.connFreqMhz == 5180);
-        if (replace) queueJoin('B');
-        else opd2515_wifi_req_disconnect();
+        if (action.disconnect) opd2515_wifi_req_disconnect();
+        if (action.replace) queueJoin('B');
+        const auto queued = opd2515_wifi_get_queued_join_gen();
         assert(discardSupersededJoin(gen, sta));
+        sta.checkCleared();
+        assert(opd2515_wifi_get_queued_join_gen() == queued && opd2515_wifi_teardown_pending() == action.disconnect);
         for (auto v : sta.connBssid) assert(!v);
         for (auto v : sta.connSsid) assert(!v);
         assert(!sta.connSsidLen && !sta.connFreqMhz && !sta.connRssiDbm);
-        assert(opd2515_wifi_has_pending_connect() == replace);
+        assert(opd2515_wifi_has_pending_connect() == action.replace);
         runQueueStep();
-        if (replace) assert(gWifi.activeConnReq.ssid[0] == 'B');
+        if (action.replace) assert(gWifi.activeConnReq.ssid[0] == 'B');
     }
+}
+
+static void testRealCompletionAndManualJoin() {
+    gNet = {};
+    gWifi.staState = OPD_STA_IDLE;
+    queueJoin('A');
+    runQueueStep();
+    const auto a = gWifi.activeConnReq.gen;
+    gWifi.activeConnGen = gNet.expectedJoinGen = a;
+    gNet.joinPending = true;
+    const uint8_t id = 'B';
+    gNet.sleeping = true;
+    assert(!opd2515_wifi_net_manual_join(&id, 1, nullptr, 0));
+    gNet.sleeping = false;
+    gWifi.dpReady = false;
+    assert(!opd2515_wifi_net_manual_join(&id, 1, nullptr, 0));
+    gWifi.dpReady = true;
+    assert(gNet.expectedJoinGen == a && gNet.joinPending && !gNet.assoc && !gNet.manualJoinGen);
+    const auto seq = gWifi.connDoneSeq;
+    const auto b = opd2515_wifi_net_manual_join(&id, 1, nullptr, 0);
+    assert(b && b != a && gNet.expectedJoinGen == b && gNet.manualJoinGen == b);
+    assert(gNet.assoc == 1 && !gNet.joinPending);
+    gWifi.doneConnGen = a;
+    onConnectDone(OPD_WIFI_RES_FAIL);
+    onConnectDone(OPD_WIFI_RES_OK);
+    assert(gNet.manualJoinGen == b && !gNet.linkUp && gNet.assoc == 1);
+    runQueueStep();
+    gWifi.activeConnGen = gWifi.doneConnGen = b;
+    gWifi.lastConnResult = OPD_WIFI_RES_OK;
+    gWifi.staState = OPD_STA_UP;
+    ++gWifi.connDoneSeq;
+    onConnectDone(OPD_WIFI_RES_OK);
+    assert(gNet.linkUp == 1 && gNet.connectionId == 1 && !gNet.manualJoinGen && gNet.assoc == 1);
+    assert(wifiManualJoinStatus(b, seq).result == OPD_WIFI_RES_OK);
+    gNet = {};
+    gWifi.staState = OPD_STA_IDLE;
+    queueJoin('C');
+    runQueueStep();
+    gNet.expectedJoinGen = gWifi.activeConnGen = gWifi.activeConnReq.gen;
+    gNet.joinPending = true;
+    onConnectDone(OPD_WIFI_RES_ASSOC_ACCEPTED);
+    onConnectDone(OPD_WIFI_RES_ASSOC_ACCEPTED);
+    assert(gNet.assoc == 1 && gNet.joinPending && !gNet.linkUp);
+    gWifi.doneConnGen = gWifi.activeConnGen;
+    onConnectDone(OPD_WIFI_RES_OK);
+    assert(gNet.linkUp == 1 && gNet.assoc == 1 && !gNet.joinPending);
 }
 } // namespace wifi_queue_test
 
@@ -2953,6 +3032,7 @@ int main() {
     wifi_queue_test::testPreparedJoinIdentity();
     wifi_queue_test::testRetiringLinkLoss();
     wifi_queue_test::testSerialLeaveOrdering();
+    wifi_queue_test::testRealCompletionAndManualJoin();
     testJoinBssSelection();
     testHotspotScanCacheAndQueue();
     testBootAndRestartTickets();

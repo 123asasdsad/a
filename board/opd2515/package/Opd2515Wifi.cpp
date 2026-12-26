@@ -5443,6 +5443,48 @@ void wifiAwdlTickWorker(uint64_t nowMs) {
 }
 
 #endif
+// Shared by the worker and the host queue tests. This resets only the
+// software fields owned by an attempt, never the radio, queue or power state.
+template <typename Station>
+static void clearJoinSoftware(Station &sta) {
+    memset(&sta.wpa2, 0, sizeof(sta.wpa2));
+    memset(&sta.sae, 0, sizeof(sta.sae));
+    memset(sta.connSsid, 0, sizeof(sta.connSsid));
+    memset(sta.connBssid, 0, sizeof(sta.connBssid));
+    sta.connSsidLen = 0u;
+    sta.connFreqMhz = 0u;
+    sta.connAid = 0u;
+    sta.connEnterprise = false;
+    sta.connAkm = opd2515_wpa2::kRsnAkmPsk;
+    sta.enterpriseMskPending = false;
+    sta.enterpriseMskReady = false;
+    sta.enterpriseMskLen = 0u;
+    memset(sta.enterprisePmk, 0, sizeof(sta.enterprisePmk));
+    sta.connPmf = false;
+    sta.connH2e = false;
+    sta.connHasAkmPsk = false;
+    sta.connHe = false;
+    sta.connHe160 = false;
+    sta.connHasHeCap = false;
+    sta.connHeCap = {};
+    sta.connHeOps = 0u;
+    sta.connBwMhz = 20u;
+    sta.saeRxState = 0u;
+}
+
+template <typename Station>
+static void clearPreparedJoin(Station &sta) {
+    clearJoinSoftware(sta);
+    sta.connRssiDbm = 0;
+}
+
+template <typename Station>
+static bool discardSupersededJoin(uint32_t gen, Station &sta) {
+    if (opd2515_a80211::joinRequestCurrent(gen)) return false;
+    clearPreparedJoin(sta);
+    return true;
+}
+
 // A join replacing an old link must honor a disconnect requested during teardown.
 bool wifiDoDisconnect() {
 #ifndef OPD2515_WIFI_QUEUE_HOST_TEST
@@ -5500,29 +5542,7 @@ bool wifiDoDisconnect() {
     }
     gWifi.staReoPool.releaseAll();
     gWifi.staState = gWifi.vdevCreated ? OPD_STA_IDLE : OPD_STA_OFF;
-    memset(&gWifi.wpa2, 0, sizeof(gWifi.wpa2));
-    memset(&gWifi.sae, 0, sizeof(gWifi.sae));
-    memset(gWifi.connSsid, 0, sizeof(gWifi.connSsid));
-    memset(gWifi.connBssid, 0, sizeof(gWifi.connBssid));
-    gWifi.connSsidLen = 0u;
-    gWifi.connFreqMhz = 0u;
-    gWifi.connAid = 0u;
-    gWifi.connEnterprise = false;
-    gWifi.connAkm = opd2515_wpa2::kRsnAkmPsk;
-    gWifi.enterpriseMskPending = false;
-    gWifi.enterpriseMskReady = false;
-    gWifi.enterpriseMskLen = 0u;
-    memset(gWifi.enterprisePmk, 0, sizeof(gWifi.enterprisePmk));
-    gWifi.connPmf = false;
-    gWifi.connH2e = false;
-    gWifi.connHasAkmPsk = false;
-    gWifi.connHe = false;
-    gWifi.connHe160 = false;
-    gWifi.connHasHeCap = false;
-    gWifi.connHeCap = {};
-    gWifi.connHeOps = 0u;
-    gWifi.connBwMhz = 20u;
-    gWifi.saeRxState = 0u;
+    clearJoinSoftware(gWifi);
     __atomic_store_n(&gWifi.staPsEnabled, false, __ATOMIC_RELEASE);
 #endif
     IOLockLock(gWifi.lock);
@@ -5688,7 +5708,7 @@ void wifiDoConnect(const PendingConnectReq &req) {
     if (replacingLink) (void)wifiDoDisconnect();
     if (!opd2515_a80211::joinRequestCurrent(req.gen)) return failEarly();
     __atomic_store_n(&gWifi.activeConnGen, req.gen, __ATOMIC_RELEASE);
-    opd2515_a80211::clearJoinIdentity(gWifi);
+    clearPreparedJoin(gWifi);
 
     uint64_t ageMs = 0;
     auto findMatchingAp = [&]() -> int {
@@ -5843,7 +5863,7 @@ void wifiDoConnect(const PendingConnectReq &req) {
         uint8_t pbuf[0x2cu];
         buildWmiPeerCreateCmd(pbuf, 0u, gWifi.connBssid, 0u);
         // Matching and key setup can outlive the request that started them.
-        if (opd2515_a80211::discardSupersededJoin(req.gen, gWifi)) return failEarly();
+        if (discardSupersededJoin(req.gen, gWifi)) return failEarly();
         if (!wmiSendCmd(kWmiCmdPeerCreate, pbuf, sizeof(pbuf))) {
             failStage = OPD_JSTG_PEER_CREATE; failStatus = 0xfffdu; failRes = OPD_WIFI_RES_FAIL;
             goto fail_join;

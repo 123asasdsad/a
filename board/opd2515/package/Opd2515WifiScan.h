@@ -185,24 +185,6 @@ inline bool waitForDirectedJoinScan(uint32_t gen, const volatile bool &active, P
     return joinRequestCurrent(gen);
 }
 
-// A rejected candidate can exit before the final generation check. Clear
-// its identity before the next lookup, including a lookup that misses.
-template <typename Station>
-inline void clearJoinIdentity(Station &sta) {
-    memset(sta.connBssid, 0, sizeof(sta.connBssid));
-    memset(sta.connSsid, 0, sizeof(sta.connSsid));
-    sta.connSsidLen = 0u;
-    sta.connFreqMhz = 0u;
-    sta.connRssiDbm = 0;
-}
-
-template <typename Station>
-inline bool discardSupersededJoin(uint32_t gen, Station &sta) {
-    if (joinRequestCurrent(gen)) return false;
-    clearJoinIdentity(sta);
-    return true;
-}
-
 // Serialized by WifiNet's ioctlLock. A stale callback cannot claim the
 // next serial request, even when generation numbers wrap past zero.
 inline bool takeManualJoin(uint32_t &owner, uint32_t done) {

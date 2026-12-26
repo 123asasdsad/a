@@ -260,6 +260,7 @@ void cachedScanDoneCb(thread_call_param_t, thread_call_param_t arg) {
     finishScan(false, true, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg)));
 }
 
+#endif
 void onConnectDone(int result) {
     ensureLocks();
     IOLockLock(gNet.ioctlLock);
@@ -354,7 +355,6 @@ void onConnectDone(int result) {
     IOLockUnlock(gNet.ioctlLock);
 }
 
-#endif
 void onLinkLost(int reason) {
     opd_wifi_fault_note(WF_LINK_LOST, reason);
     opd2515_wifi_forget_scan_coverage();
@@ -1201,6 +1201,7 @@ extern "C" void opd2515_wifi_net_on_client_opened(void) {
     IOLockUnlock(gNet.ioctlLock);
 }
 
+#endif
 extern "C" uint32_t opd2515_wifi_net_manual_join(const uint8_t *ssid, uint8_t ssidLen,
                                                 const char *pass, uint32_t passLen) {
     ensureLocks();
@@ -1230,7 +1231,6 @@ extern "C" uint32_t opd2515_wifi_net_manual_join(const uint8_t *ssid, uint8_t ss
     return gen;
 }
 
-#endif
 extern "C" void opd2515_wifi_net_on_manual_leave(void) {
     ensureLocks();
     IOLockLock(gNet.ioctlLock);
