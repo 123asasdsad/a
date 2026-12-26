@@ -67,12 +67,6 @@ static inline uint32_t sheng_wifi_channel_flags(uint32_t mhz, uint8_t bw_code) {
 extern "C" {
 #endif
 
-#if defined(__APPLE__)
-#define SHENG_AWDL_DC __attribute__((section("__DATA_CONST,__const")))
-#else
-#define SHENG_AWDL_DC
-#endif
-
 #if defined(__clang__)
 #define SHENG_AWDL_NOINLINE __attribute__((noinline, minsize))
 #elif defined(__GNUC__)
@@ -82,7 +76,7 @@ extern "C" {
 #endif
 
 /* Fixed Apple AWDL BSSID: 00:25:00:FF:94:73 */
-static const uint8_t kShengAwdlBssid[6] SHENG_AWDL_DC = { 0x00u, 0x25u, 0x00u, 0xffu, 0x94u, 0x73u };
+static const uint8_t kShengAwdlBssid[6] = { 0x00u, 0x25u, 0x00u, 0xffu, 0x94u, 0x73u };
 
 /* macOS 27 (26C5035r IO80211Family + wifip2pd) wire sizes & offsets. */
 #define SHENG_AWDL_CAPS_BYTES               23u
@@ -253,7 +247,7 @@ struct sheng_awdl_act_frm_hdr {
   int32_t  chain_rssi;          /* +0x44: per-chain RSSI (0 when absent) */
 };
 
-/* Bounded membership check on small __DATA_CONST tables (avoids sparse jump tables in __TEXT). */
+/* Bounded membership check on small tables (avoids sparse jump tables). */
 static inline SHENG_AWDL_NOINLINE int sheng_awdl_in_u16_list(int32_t v, const uint16_t *arr, size_t n) {
   if (v < 0 || v > 65535) return 0;
   for (size_t i = 0u; i < n; i++) {
@@ -266,7 +260,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_in_u16_list(int32_t v, const ui
  * Notably excludes 293 (LLW_IF_CREATE), 364/365 (LOWLATENCY/DISPLAY_STATE),
  * 389 (USERSPACE_P2P_OPTIONS), and 395 (AWDL_UPDATE_SERVICE_COUNT). */
 static inline SHENG_AWDL_NOINLINE int sheng_awdl_is_nan_ioctl(int32_t req_type) {
-  static const uint16_t kNanExtra[] SHENG_AWDL_DC = {
+  static const uint16_t kNanExtra[] = {
     355u, 366u, 367u,
     385u, 398u, 400u, 401u,
     412u, 413u, 420u,
@@ -302,7 +296,7 @@ static inline int sheng_awdl_cc_is_alpha2(const char cc[3]) {
 }
 
 static inline SHENG_AWDL_NOINLINE int sheng_awdl_cc_is_eu_jp(const char cc[3]) {
-  static const char kEuJp[][3] SHENG_AWDL_DC = {
+  static const char kEuJp[][3] = {
     "AT", "BE", "CH", "CZ", "DE", "DK", "ES", "EU", "FI", "FR",
     "GB", "GR", "HU", "IE", "IT", "JP", "KR", "NL", "NO", "PL",
     "PT", "RO", "SE",
@@ -318,7 +312,7 @@ static inline char sheng_awdl_tolower(char c) {
   return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
 }
 
-/* Bounded case-insensitive substring search (no libc dependency, no __TEXT literals). */
+/* Bounded case-insensitive substring search (no libc dependency). */
 static inline SHENG_AWDL_NOINLINE int sheng_awdl_contains_ci(const char *hay, size_t hay_len, const char *needle) {
   if (!hay || !needle || needle[0] == '\0') return 0;
   size_t nlen = 0u;
@@ -338,7 +332,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_contains_ci(const char *hay, si
  * - EXPLICIT_AWDL: AirDrop, Sidecar, Rapport, Remote Camera/Screen, RTMode, etc.
  * - OPPORTUNISTIC: Fast AWDL Discovery, Assisted Discovery, etc. */
 static inline SHENG_AWDL_NOINLINE uint8_t sheng_awdl_classify_traffic(const char *uid, size_t uid_len) {
-  static const char kInfraTags[][36] SHENG_AWDL_DC = {
+  static const char kInfraTags[][36] = {
     "active airplay over infrastructure",
     "airplay over infrastructure",
     "airplay sink mode",
@@ -351,7 +345,7 @@ static inline SHENG_AWDL_NOINLINE uint8_t sheng_awdl_classify_traffic(const char
     "airplay",
     "media",
   };
-  static const char kExplicitTags[][28] SHENG_AWDL_DC = {
+  static const char kExplicitTags[][28] = {
     "airdrop",
     "sidecar",
     "rapport",
@@ -835,20 +829,20 @@ struct sheng_awdl_svc_label {
   const uint8_t *bytes;
 };
 
-static const uint8_t kShengAwdlLblAirplayTcp[] SHENG_AWDL_DC = {8, '_', 'a', 'i', 'r', 'p', 'l', 'a', 'y', 4, '_', 't', 'c', 'p', 5, 'l', 'o', 'c', 'a', 'l'};
-static const uint8_t kShengAwdlLblAirplayUdp[] SHENG_AWDL_DC = {8, '_', 'a', 'i', 'r', 'p', 'l', 'a', 'y', 4, '_', 'u', 'd', 'p', 5, 'l', 'o', 'c', 'a', 'l'};
-static const uint8_t kShengAwdlLblRaopTcp[] SHENG_AWDL_DC = {5, '_', 'r', 'a', 'o', 'p', 4, '_', 't', 'c', 'p', 5, 'l', 'o', 'c', 'a', 'l'};
-static const uint8_t kShengAwdlLblRaopUdp[] SHENG_AWDL_DC = {5, '_', 'r', 'a', 'o', 'p', 4, '_', 'u', 'd', 'p', 5, 'l', 'o', 'c', 'a', 'l'};
-static const uint8_t kShengAwdlLblAirdropTcp[] SHENG_AWDL_DC = {8, '_', 'a', 'i', 'r', 'd', 'r', 'o', 'p', 4, '_', 't', 'c', 'p', 5, 'l', 'o', 'c', 'a', 'l'};
-static const uint8_t kShengAwdlLblAirdropUdp[] SHENG_AWDL_DC = {8, '_', 'a', 'i', 'r', 'd', 'r', 'o', 'p', 4, '_', 'u', 'd', 'p', 5, 'l', 'o', 'c', 'a', 'l'};
-static const uint8_t kShengAwdlLblTcpLocal[] SHENG_AWDL_DC = {4, '_', 't', 'c', 'p', 5, 'l', 'o', 'c', 'a', 'l'};
-static const uint8_t kShengAwdlLblUdpLocal[] SHENG_AWDL_DC = {4, '_', 'u', 'd', 'p', 5, 'l', 'o', 'c', 'a', 'l'};
-static const uint8_t kShengAwdlLblLocal[] SHENG_AWDL_DC = {5, 'l', 'o', 'c', 'a', 'l'};
-static const uint8_t kShengAwdlLblIp6Arpa[] SHENG_AWDL_DC = {3, 'i', 'p', '6', 4, 'a', 'r', 'p', 'a'};
-static const uint8_t kShengAwdlLblIp4Arpa[] SHENG_AWDL_DC = {3, 'i', 'p', '4', 4, 'a', 'r', 'p', 'a'};
+static const uint8_t kShengAwdlLblAirplayTcp[] = {8, '_', 'a', 'i', 'r', 'p', 'l', 'a', 'y', 4, '_', 't', 'c', 'p', 5, 'l', 'o', 'c', 'a', 'l'};
+static const uint8_t kShengAwdlLblAirplayUdp[] = {8, '_', 'a', 'i', 'r', 'p', 'l', 'a', 'y', 4, '_', 'u', 'd', 'p', 5, 'l', 'o', 'c', 'a', 'l'};
+static const uint8_t kShengAwdlLblRaopTcp[] = {5, '_', 'r', 'a', 'o', 'p', 4, '_', 't', 'c', 'p', 5, 'l', 'o', 'c', 'a', 'l'};
+static const uint8_t kShengAwdlLblRaopUdp[] = {5, '_', 'r', 'a', 'o', 'p', 4, '_', 'u', 'd', 'p', 5, 'l', 'o', 'c', 'a', 'l'};
+static const uint8_t kShengAwdlLblAirdropTcp[] = {8, '_', 'a', 'i', 'r', 'd', 'r', 'o', 'p', 4, '_', 't', 'c', 'p', 5, 'l', 'o', 'c', 'a', 'l'};
+static const uint8_t kShengAwdlLblAirdropUdp[] = {8, '_', 'a', 'i', 'r', 'd', 'r', 'o', 'p', 4, '_', 'u', 'd', 'p', 5, 'l', 'o', 'c', 'a', 'l'};
+static const uint8_t kShengAwdlLblTcpLocal[] = {4, '_', 't', 'c', 'p', 5, 'l', 'o', 'c', 'a', 'l'};
+static const uint8_t kShengAwdlLblUdpLocal[] = {4, '_', 'u', 'd', 'p', 5, 'l', 'o', 'c', 'a', 'l'};
+static const uint8_t kShengAwdlLblLocal[] = {5, 'l', 'o', 'c', 'a', 'l'};
+static const uint8_t kShengAwdlLblIp6Arpa[] = {3, 'i', 'p', '6', 4, 'a', 'r', 'p', 'a'};
+static const uint8_t kShengAwdlLblIp4Arpa[] = {3, 'i', 'p', '4', 4, 'a', 'r', 'p', 'a'};
 
 /* _awdl_labels: the 14 on-air dictionary entries, in table order (the first match wins). */
-static const struct sheng_awdl_svc_label kShengAwdlAirLabels[] SHENG_AWDL_DC = {
+static const struct sheng_awdl_svc_label kShengAwdlAirLabels[] = {
   {0xc001u, 20u, kShengAwdlLblAirplayTcp}, {0xc002u, 20u, kShengAwdlLblAirplayUdp}, {0xc003u, 9u, kShengAwdlLblAirplayTcp},
   {0xc004u, 17u, kShengAwdlLblRaopTcp},    {0xc005u, 17u, kShengAwdlLblRaopUdp},    {0xc006u, 6u, kShengAwdlLblRaopTcp},
   {0xc007u, 20u, kShengAwdlLblAirdropTcp}, {0xc008u, 20u, kShengAwdlLblAirdropUdp}, {0xc009u, 9u, kShengAwdlLblAirdropTcp},
@@ -856,7 +850,7 @@ static const struct sheng_awdl_svc_label kShengAwdlAirLabels[] SHENG_AWDL_DC = {
   {0xc00du, 9u, kShengAwdlLblIp6Arpa},     {0xc00eu, 9u, kShengAwdlLblIp4Arpa},
 };
 /* _v1_labels: wifip2pd's D2D codes. 0xc027 points back at the record name and expands to nothing. */
-static const struct sheng_awdl_svc_label kShengAwdlD2dLabels[] SHENG_AWDL_DC = {
+static const struct sheng_awdl_svc_label kShengAwdlD2dLabels[] = {
   {0xc027u, 0u, kShengAwdlLblLocal}, {0xc00cu, 11u, kShengAwdlLblTcpLocal},
   {0xc01cu, 11u, kShengAwdlLblUdpLocal}, {0xc011u, 6u, kShengAwdlLblLocal},
 };
@@ -1022,13 +1016,13 @@ static inline size_t sheng_awdl_svc_emit(struct sheng_awdl_ioctl_state *st, cons
   return 3u + tl;
 }
 
-/* Service names allowed in on-air 0x02 ServiceResponse TLVs (stored in __DATA_CONST to preserve __TEXT
- * headroom). Tier 1 (priority 1): AirDrop (incl. AirDropNW _asquic._udp)/AirPlay/RAOP plus macOS 27
+/* Service names allowed in on-air 0x02 ServiceResponse TLVs.
+ * Tier 1 (priority 1): AirDrop (incl. AirDropNW _asquic._udp)/AirPlay/RAOP plus macOS 27
  * Rapport pairing services. Tier 2 (priority 2): Continuity services (_companion-link, _rdlink,
  * _remotepairing, _sidecar, _continuity). Tier 1 records are always emitted ahead of Tier 2 so
  * Continuity services can never evict AirDrop/AirPlay/pairing TLVs if the MIF TLV buffer fills up. */
 static inline SHENG_AWDL_NOINLINE int sheng_awdl_svc_priority(const uint8_t *name, size_t name_len) {
-  static const char kAllowCore[][28] SHENG_AWDL_DC = {
+  static const char kAllowCore[][28] = {
     "airplay",
     "raop",
     "airdrop",
@@ -1036,7 +1030,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_svc_priority(const uint8_t *nam
     "appsvcprepair",
     "applicationservicepairing",
   };
-  static const char kAllowContinuity[][20] SHENG_AWDL_DC = {
+  static const char kAllowContinuity[][20] = {
     "companion-link",
     "rdlink",
     "remotepairing",
@@ -1141,7 +1135,7 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_push_service_tlvs(
 
   /* 0x02: Tier 1 (AirDrop/AirPlay/RAOP/Rapport pairing) PTR/SRV/TXT first, then Tier 2 Continuity
    * (companion-link/rdlink/remotepairing/sidecar/continuity) PTR/SRV/TXT so AirDrop is never evicted. */
-  static const uint8_t kPasses[3] SHENG_AWDL_DC = {SHENG_AWDL_RR_PTR, SHENG_AWDL_RR_SRV, SHENG_AWDL_RR_TXT};
+  static const uint8_t kPasses[3] = {SHENG_AWDL_RR_PTR, SHENG_AWDL_RR_SRV, SHENG_AWDL_RR_TXT};
   for (int prio = 1; prio <= 2; prio++) {
     for (unsigned p = 0u; p < 3u; p++) {
       for (size_t cur = 0u; cur + 3u <= st->service_tlvs_len;) {
@@ -1358,7 +1352,7 @@ static inline uint32_t sheng_awdl_default_tx_freq(const struct sheng_awdl_ioctl_
 static inline SHENG_AWDL_NOINLINE int sheng_awdl_try_tx_oob_payload(const struct sheng_awdl_ioctl_state *st,
                                                 const struct sheng_awdl_ops *ops,
                                                 const uint8_t *buf, size_t len) {
-  static const uint8_t kBcast[6] SHENG_AWDL_DC = { 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu };
+  static const uint8_t kBcast[6] = { 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu };
   if (!buf || len < 16u || !ops || !ops->tx_action) return 0;
   size_t scan_limit = len > 16u ? (len - 16u) : 0u;
   if (scan_limit > 64u) scan_limit = 64u;
@@ -1414,7 +1408,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
 
   if (is_set) {
     if (req_type >= 300) {
-      static const uint16_t kSetHighNoop[] SHENG_AWDL_DC = {
+      static const uint16_t kSetHighNoop[] = {
         SHENG_A80211_DISPLAY_STATE, SHENG_A80211_P2P_COEX_PROTECTION,
         SHENG_A80211_AWDL_PEER_SVC_NOTIFY,
         SHENG_A80211_AWDL_PEER_PARAMS, SHENG_A80211_AWDL_CONFIG,
@@ -1813,7 +1807,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
       if (buf && len >= 8u) memcpy(&st->encryption_type, buf + 4, 4);
       return 0;
     default: {
-      static const uint16_t kSetLowNoop[] SHENG_AWDL_DC = {
+      static const uint16_t kSetLowNoop[] = {
         SHENG_A80211_CHANNEL, SHENG_A80211_AWDL_SYNC_PARAMS,
         SHENG_A80211_AWDL_EXT_SM_PARAMS, SHENG_A80211_AWDL_CONT_ELECTION,
         SHENG_A80211_AWDL_BSSID, SHENG_A80211_AWDL_AW_AP_ALIGN,
@@ -1831,7 +1825,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
 
   /* ---- GET requests ---- */
   if (req_type >= 300) {
-    static const uint16_t kGetHighStub[] SHENG_AWDL_DC = {
+    static const uint16_t kGetHighStub[] = {
       SHENG_A80211_AWDL_LOW_LATENCY_STATS, SHENG_A80211_LOW_LATENCY_STATS,
       SHENG_A80211_AWDL_PEER_PRESENCE, SHENG_A80211_AWDL_CONFIG,
       SHENG_A80211_AWDL_GATEWAY_MAC, SHENG_A80211_AWDL_CHAN_MAP,
@@ -1960,7 +1954,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
     return 0;
   }
   case SHENG_A80211_VIRTUAL_IF_PARENT: {
-    static const char kParent[] SHENG_AWDL_DC = "en0";
+    static const char kParent[] = "en0";
     if (!buf || len < 4u) return err->err_inval;
     uint32_t n = len < 16u ? len : 16u;
     memset(buf, 0, n);
@@ -1986,7 +1980,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
   case SHENG_A80211_SUPPORTED_CHANNELS:
   case SHENG_A80211_HW_SUPPORTED_CHANS: {
     if (!buf || len < 8u) return err->err_inval;
-    static const uint16_t kAwdlFreqs[] SHENG_AWDL_DC = {
+    static const uint16_t kAwdlFreqs[] = {
       2437u, 5180u, 5200u, 5220u, 5240u, 5745u, 5765u, 5785u, 5805u, 5825u
     };
     uint32_t max_entries = (len - 8u) / (uint32_t)sizeof(struct sheng_wifi_channel);
@@ -2013,8 +2007,8 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
   }
   case SHENG_A80211_DRIVER_VERSION:
   case SHENG_A80211_HARDWARE_VERSION: {
-    static const char kDrvVer[] SHENG_AWDL_DC = "nativewifi-awdl 1";
-    static const char kHwVer[] SHENG_AWDL_DC = "WCN7850";
+    static const char kDrvVer[] = "nativewifi-awdl 1";
+    static const char kHwVer[] = "WCN7850";
     if (!buf || len == 0u) return err->err_inval;
     const char *s = (req_type == SHENG_A80211_DRIVER_VERSION) ? kDrvVer : kHwVer;
     size_t slen = strlen(s) + 1u;
@@ -2255,7 +2249,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
     return 0;
   }
   default: {
-    static const uint16_t kGetLowStub[] SHENG_AWDL_DC = {
+    static const uint16_t kGetLowStub[] = {
       SHENG_A80211_PEER_DATA_STATS, SHENG_A80211_AWDL_EXT_SM_PARAMS,
       SHENG_A80211_AWDL_PEER_SVC_REQ, SHENG_A80211_AWDL_AW_AP_ALIGN,
       SHENG_A80211_AWDL_ELECTION_RSSI_THRESH, SHENG_A80211_AWDL_SERVICES,

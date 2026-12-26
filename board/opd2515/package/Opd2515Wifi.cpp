@@ -742,7 +742,8 @@ extern "C" void opd_wifi_fault_note(OpdFaultEvent ev, uint32_t a, uint32_t b, ui
 
 extern "C" __attribute__((noinline))
 int opd_wifi_format_fault(char *buf, uint32_t cap) {
-    static const char *const names[] = {
+    // Inline short labels so they need no pointer entries in the kernel's constrained __DATA_CONST.
+    static const char names[][sizeof("FRESH_LINK_GUARD")] = {
         "REQUEST", "CACHE_HIT", "COALESCED", "JOIN_GUARD", "FRESH_LINK_GUARD",
         "COVERAGE_HIT", "AWDL_DATA_GUARD", "WMI_SUBMIT", "WMI_STARTED",
         "FOREIGN_CHANNEL", "HOME_CHANNEL", "COMPLETED", "ABORTED", "START_FAILED",
