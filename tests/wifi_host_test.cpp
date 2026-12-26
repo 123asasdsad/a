@@ -1856,7 +1856,11 @@ static void testWifiDiagAndVrmAgg() {
 }
 
 // Run the driver's request handlers and worker queue against a ready, idle radio.
-extern "C" void opd2515_wifi_get_status(Opd2515WifiStatus *st) { *st = {}; }
+static constexpr uint8_t currentBssid[6] = {2, 1, 2, 3, 4, 5};
+extern "C" void opd2515_wifi_get_status(Opd2515WifiStatus *st) {
+    *st = {};
+    memcpy(st->bssid, currentBssid, sizeof(currentBssid));
+}
 namespace wifi_queue_test {
 using IOLock = bool;
 static IOLock ioctlMutex;
@@ -1912,6 +1916,9 @@ static struct Bridge {
     bool power = true, linkSuppressed = false, joinPending = false, enterpriseAssocAccepted = false;
     uint32_t expectedJoinGen = 0, manualJoinGen = 0;
     AssocDelivery assocDelivery;
+    AssocEvent27 assocEvTmp = {};
+    uint8_t event[548] = {};
+    size_t eventLen = 0;
     int assocResult = kAssocPending;
     unsigned down = 0, assoc = 0, linkUp = 0;
     bool sleeping = false;
@@ -1925,12 +1932,18 @@ static void postLinkDown(bool involuntary, int) {
     if (!involuntary) assert(!opd2515_wifi_get_queued_join_gen() && opd2515_wifi_teardown_pending());
     ++gNet.down;
 }
-static void postAssocResult(bool = true) { assert(ioctlMutex); ++gNet.assoc; }
 
 static void sm8845_usbcon_printf(const char *, ...) {}
 static void opd_wifi_fault_note(OpdFaultEvent, uint32_t, int) {}
 static void opd2515_ethernet_wifi_speed(uint64_t) {}
-static void postEvent(uint32_t, const void *, size_t) { assert(ioctlMutex); }
+static void postEvent(uint32_t code, const void *payload, size_t len) {
+    assert(ioctlMutex);
+    if (code != 9) return; // KEV_IEEE80211 association result
+    assert((!payload && !len) || (payload && len == sizeof(gNet.event)));
+    ++gNet.assoc;
+    gNet.eventLen = len;
+    if (len) memcpy(gNet.event, payload, len);
+}
 static void postLink(bool up) { assert(ioctlMutex); if (up) ++gNet.linkUp; }
 
 #include "../board/opd2515/package/Opd2515WifiNet.cpp"
@@ -2251,6 +2264,20 @@ static void testPreparedJoinIdentity() {
     }
 }
 
+// 26C5035r event layout. Check the posted bytes, not the bridge's scratch object.
+static void checkAssocEvent(bool modern, uint32_t result, const uint8_t *bssid) {
+    assert(gNet.assoc == 1 && gNet.eventLen == (modern ? 548u : 0u));
+    if (!modern) return;
+    uint8_t expected[548] = {};
+    memcpy(expected + 0x214, &result, sizeof(result));
+    expected[0x218] = 1;
+    if (bssid) {
+        memcpy(expected, bssid, 6);
+        memcpy(expected + 0x21c, bssid, 6);
+    }
+    assert(!memcmp(gNet.event, expected, sizeof(expected)));
+}
+
 static void testSerialCancelQuery() {
     const struct { int result; uint32_t query; } cases[] = {
         {OPD_WIFI_RES_OK, kAssocOk}, {OPD_WIFI_RES_TIMEOUT, kAssocTimeout},
@@ -2259,6 +2286,7 @@ static void testSerialCancelQuery() {
     for (bool modern : {false, true}) for (bool leave : {false, true}) for (const auto &entry : cases) {
         gNet = {};
         gNet.assocDelivery.begin(modern);
+        memset(&gNet.assocEvTmp, 0xa5, sizeof(gNet.assocEvTmp));
         queueJoin('A');
         gNet.expectedJoinGen = opd2515_wifi_get_queued_join_gen();
         gNet.joinPending = true;
@@ -2269,10 +2297,12 @@ static void testSerialCancelQuery() {
         const uint8_t id = 'B';
         const auto b = opd2515_wifi_net_manual_join(&id, 1, nullptr, 0);
         assert(b && gNet.assoc == 1 && gNet.assocResult == kAssocFailed);
+        checkAssocEvent(modern, kAssocFailed, nullptr);
         runQueueStep();
         gWifi.activeConnGen = gWifi.doneConnGen = b;
         onConnectDone(entry.result);
         assert(gNet.assoc == 1 && uint32_t(gNet.assocResult) == entry.query);
+        checkAssocEvent(modern, kAssocFailed, nullptr);
         // Modern notifications carry their own value. Legacy readers may
         // first ask after B has finished, and can read the result twice.
         for (int i = 0; i < 2; ++i)
@@ -2356,6 +2386,7 @@ static void testRealCompletionAndManualJoin() {
         gNet.joinPending = true;
         onConnectDone(entry.result);
         assert(gNet.assoc == 1);
+        checkAssocEvent(true, entry.before, currentBssid);
         leaveCompletedJoin(entry.before, entry.after);
     }
 }

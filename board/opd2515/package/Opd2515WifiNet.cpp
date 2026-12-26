@@ -162,7 +162,7 @@ void postLinkDown(bool involuntary, int reason) {
     sm8845_usbcon_printf("[wifi-net] link DOWN posted to en0 + airportd (invol=%u reason=%d)\r\n",
                          involuntary ? 1u : 0u, reason);
 }
-
+#endif
 void postAssocResult(bool includeAddress = true) {
     if (gNet.assocDelivery.modern()) {
         Opd2515WifiStatus st = {};
@@ -177,7 +177,7 @@ void postAssocResult(bool includeAddress = true) {
         postEvent(kEvAssocDone, nullptr, 0u);
     }
 }
-
+#ifndef OPD2515_WIFI_QUEUE_HOST_TEST
 void noteArpDhcp(const uint8_t *e, uint32_t n, bool out) {
     if (n < 34u) return;
     uint16_t ethType = static_cast<uint16_t>((e[12] << 8) | e[13]);
