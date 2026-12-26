@@ -4824,6 +4824,27 @@ void wifiAwdlDoRoc(uint32_t freqMhz, uint32_t dwellMs) {
                          vdev, freqMhz, dwellMs, sid, ok ? 1u : 0u);
 }
 
+// Keep the large variadic argument area out of the clock/peer status frame.
+__attribute__((noinline))
+void wifiAwdlDumpFrameStats() {
+    const auto &a = gWifi.awdl;
+    sm8845_usbcon_printf(
+        "[awdl] stats: rx_psf=%u rx_mif=%u tx_psf=%u tx_mif=%u tx_data=%u rx_data=%u comp=%u/%u rec=%u txmode=%u tclComp=%u/%u offComp=%u/%u/%u defer=%u/%u/%u/%u wake=%u/%u/%u/%u scanSkip=%u amsdu=%u pad=%u osnap=%u fcs=%u rxOtherAct=%u drop(self=%u trunc=%u evict=%u raw=%u/%u/%u/%u) ucastMgmtErr=%u offLastErr=%u dropNotUp=%u\r\n",
+        a.rxPsfTotal, a.rxMifTotal, a.txPsfTotal, a.txMifTotal,
+        a.txDataTotal, a.rxDataTotal,
+        gWifi.awdlMgmtTxCompOk, gWifi.awdlMgmtTxCompErr, gWifi.awdlRecoverCount,
+        gWifi.awdlDataTxMode, gWifi.awdlTclCompOk, gWifi.awdlTclCompErr,
+        gWifi.awdlOffCompOk, gWifi.awdlOffCompErr, gWifi.awdlOffTxDropFull,
+        gWifi.awdlDeferEnq, gWifi.awdlDeferFlush, gWifi.awdlDeferTimeout, gWifi.awdlDeferDropFull,
+        gWifi.awdlWakeEnq, gWifi.awdlWakeSent, gWifi.awdlWakeDropExp, gWifi.awdlWakeDropFull,
+        gWifi.awdlScanSkipped,
+        a.drops.dataRxAmsdu, a.drops.dataRxQosPad, a.drops.dataRxOuterSnap, a.drops.dataRxFcsTrim,
+        gWifi.awdlActionRxOther,
+        a.drops.afSelfLoop, a.drops.afTruncTlv, a.drops.peerTableEvict,
+        a.drops.dataRxNotData, a.drops.dataRxBadDs, a.drops.dataRxBadLlc, a.drops.dataRxBadMagic,
+        gWifi.awdlUcastMgmtCompErr, gWifi.awdlOffLastErrStatus, gWifi.awdlTxDropNotUp);
+}
+
 __attribute__((noinline))
 void wifiAwdlDumpStatus() {
     const auto &a = gWifi.awdl;
@@ -4841,21 +4862,7 @@ void wifiAwdlDumpStatus() {
         a.topMaster[0], a.topMaster[1], a.topMaster[2],
         a.topMaster[3], a.topMaster[4], a.topMaster[5],
         a.topMasterMetric, a.distToMaster, (long long)a.masterTsfOffsetUs, a.activePeerCount());
-    sm8845_usbcon_printf(
-        "[awdl] stats: rx_psf=%u rx_mif=%u tx_psf=%u tx_mif=%u tx_data=%u rx_data=%u comp=%u/%u rec=%u txmode=%u tclComp=%u/%u offComp=%u/%u/%u defer=%u/%u/%u/%u wake=%u/%u/%u/%u scanSkip=%u amsdu=%u pad=%u osnap=%u fcs=%u rxOtherAct=%u drop(self=%u trunc=%u evict=%u raw=%u/%u/%u/%u) ucastMgmtErr=%u offLastErr=%u dropNotUp=%u\r\n",
-        a.rxPsfTotal, a.rxMifTotal, a.txPsfTotal, a.txMifTotal,
-        a.txDataTotal, a.rxDataTotal,
-        gWifi.awdlMgmtTxCompOk, gWifi.awdlMgmtTxCompErr, gWifi.awdlRecoverCount,
-        gWifi.awdlDataTxMode, gWifi.awdlTclCompOk, gWifi.awdlTclCompErr,
-        gWifi.awdlOffCompOk, gWifi.awdlOffCompErr, gWifi.awdlOffTxDropFull,
-        gWifi.awdlDeferEnq, gWifi.awdlDeferFlush, gWifi.awdlDeferTimeout, gWifi.awdlDeferDropFull,
-        gWifi.awdlWakeEnq, gWifi.awdlWakeSent, gWifi.awdlWakeDropExp, gWifi.awdlWakeDropFull,
-        gWifi.awdlScanSkipped,
-        a.drops.dataRxAmsdu, a.drops.dataRxQosPad, a.drops.dataRxOuterSnap, a.drops.dataRxFcsTrim,
-        gWifi.awdlActionRxOther,
-        a.drops.afSelfLoop, a.drops.afTruncTlv, a.drops.peerTableEvict,
-        a.drops.dataRxNotData, a.drops.dataRxBadDs, a.drops.dataRxBadLlc, a.drops.dataRxBadMagic,
-        gWifi.awdlUcastMgmtCompErr, gWifi.awdlOffLastErrStatus, gWifi.awdlTxDropNotUp);
+    wifiAwdlDumpFrameStats();
     uint32_t hiRel = 0u;
     for (uint32_t i = 8u; i < 16u; ++i) hiRel += gWifi.awdlTclRelHist[i];
     uint64_t cntvct = 0u;

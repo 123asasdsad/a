@@ -187,6 +187,40 @@ void opsPresenceDone(void *, const uint8_t mac[6]) {
     opd2515_wifi_awdl_ensure_peer_hw(mac);
 }
 
+// Do not put the sockaddr and logging arguments on the event batch frame.
+__attribute__((noinline))
+void notifyAwdlNode(ifnet_t ifp, const sheng_awdl_node_event &event, uint32_t drops) {
+    errno_t rc = ENXIO;
+    if (ifp) {
+        struct sockaddr_dl sdl;
+        memset(&sdl, 0, sizeof(sdl));
+        sdl.sdl_len = sizeof(sdl);
+        sdl.sdl_family = AF_LINK;
+        sdl.sdl_index = static_cast<u_short>(ifnet_index(ifp));
+        sdl.sdl_type = IFT_ETHER;
+        sdl.sdl_alen = 6;
+        memcpy(LLADDR(&sdl), event.mac, 6u);
+        if (event.kind == SHENG_AWDL_NODE_PRESENT) {
+            u_int8_t srvinfo[48];
+            memset(srvinfo, 0, sizeof(srvinfo));
+            rc = ifnet_notice_node_presence(ifp, reinterpret_cast<struct sockaddr *>(&sdl),
+                                            event.rssi, 100, 100, srvinfo);
+        } else {
+            rc = ifnet_notice_node_absence(ifp, reinterpret_cast<struct sockaddr *>(&sdl));
+        }
+    }
+    uint32_t cur = __atomic_load_n(&gAwdlNodeLogCount, __ATOMIC_RELAXED);
+    if (cur < kAwdlDiagLogLimit &&
+        __atomic_compare_exchange_n(&gAwdlNodeLogCount, &cur, cur + 1u, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+        sm8845_usbcon_printf("[awdl-k] node %s %02x:%02x:%02x:%02x:%02x:%02x rssi=%d rc=%d drops=%u\r\n",
+                             event.kind == SHENG_AWDL_NODE_PRESENT ? "presence" : "absence",
+                             event.mac[0], event.mac[1], event.mac[2],
+                             event.mac[3], event.mac[4], event.mac[5],
+                             static_cast<int>(event.rssi), static_cast<int>(rc),
+                             static_cast<unsigned>(drops));
+    }
+}
+
 // Hands queued neighbour events to XNU IPv6 ND6ALT stack. NEVER hold gAwdlLock or gAwdlNodeLock!
 __attribute__((noinline))
 void drainAwdlNodes() {
@@ -199,35 +233,7 @@ void drainAwdlNodes() {
     if (n == 0u) return;
     ifnet_t ifp = static_cast<ifnet_t>(opd2515_ethernet_awdl_ifnet());
     for (uint32_t i = 0u; i < n; ++i) {
-        errno_t rc = ENXIO;
-        if (ifp) {
-            struct sockaddr_dl sdl;
-            memset(&sdl, 0, sizeof(sdl));
-            sdl.sdl_len = sizeof(sdl);
-            sdl.sdl_family = AF_LINK;
-            sdl.sdl_index = static_cast<u_short>(ifnet_index(ifp));
-            sdl.sdl_type = IFT_ETHER;
-            sdl.sdl_alen = 6;
-            memcpy(LLADDR(&sdl), evs[i].mac, 6u);
-            if (evs[i].kind == SHENG_AWDL_NODE_PRESENT) {
-                u_int8_t srvinfo[48];
-                memset(srvinfo, 0, sizeof(srvinfo));
-                rc = ifnet_notice_node_presence(ifp, reinterpret_cast<struct sockaddr *>(&sdl),
-                                                evs[i].rssi, 100, 100, srvinfo);
-            } else {
-                rc = ifnet_notice_node_absence(ifp, reinterpret_cast<struct sockaddr *>(&sdl));
-            }
-        }
-        uint32_t cur = __atomic_load_n(&gAwdlNodeLogCount, __ATOMIC_RELAXED);
-        if (cur < kAwdlDiagLogLimit &&
-            __atomic_compare_exchange_n(&gAwdlNodeLogCount, &cur, cur + 1u, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-            sm8845_usbcon_printf("[awdl-k] node %s %02x:%02x:%02x:%02x:%02x:%02x rssi=%d rc=%d drops=%u\r\n",
-                                 evs[i].kind == SHENG_AWDL_NODE_PRESENT ? "presence" : "absence",
-                                 evs[i].mac[0], evs[i].mac[1], evs[i].mac[2],
-                                 evs[i].mac[3], evs[i].mac[4], evs[i].mac[5],
-                                 static_cast<int>(evs[i].rssi), static_cast<int>(rc),
-                                 static_cast<unsigned>(drops));
-        }
+        notifyAwdlNode(ifp, evs[i], drops);
     }
 }
 
