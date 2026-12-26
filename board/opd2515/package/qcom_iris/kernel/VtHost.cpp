@@ -55,6 +55,7 @@
 #include "VtPieces.h"
 #include "IrisMedia.h"
 #include "VtKeep.h"
+#include "VtSurface.h"
 #include "QcomIrisColor.h"
 #include <pexpert/pexpert.h>
 
@@ -76,6 +77,7 @@ volatile uint32_t vt_host_keep = 1;   // video keep: the pool's surfaces stay re
 KeepCounts *vt_host_kept;             // allocated with the first program that decodes
 volatile uint32_t vt_host_frames_dropped;   // handed over as dropped (frame thinning), no pixels
 volatile uint32_t vt_host_frames_skipped;   // of those, never given to the device (a temporal layer above the kept ones)
+volatile uint32_t vt_host_frames_copied;    // decoded into a buffer of the host's own and copied into the player's by the processor
 volatile uint32_t vt_host_ten_bit_frames, vt_host_widened_frames;   // given to a Main 10 encoder: with ten bits, with eight (widened)
 volatile uint32_t vt_host_frames_too_large;   // refused: more than the decoder's input buffer holds
 volatile uint32_t vt_host_error_stage;
@@ -477,6 +479,8 @@ struct Session {
     bool keep = false;
     SurfaceKeeper<ReadySurface> kept;
     uint32_t extendBottom = 0;   // the ExtendedPixelsBottom the last Dpba asked for
+    uint32_t captureBytes = 0;   // the device's CAPTURE buffer, G_FMT's sizeimage at the last capture setup; 0 before it
+    uint64_t askedAllocation = 0;   // the IOSurfaceAllocSize the last Dpba asked for
     uint32_t colorSpace = 0;     // V4L2 colorspace (colr/nclx or Iris HFI_PROP_SIGNAL_COLOR_INFO)
     uint8_t  colorYcbcr = 0, colorXfer = 0, colorQuant = 0;
     bool     colorChanged = false;
@@ -937,6 +941,7 @@ bool hostRequest(Session *s, Writer &w, const uint8_t *buffer, uint64_t request)
 
 // --- P3: the guest's pool surfaces as CAPTURE buffers --------------------------------------------------------------------
 void pixelBufferAttributes(Session *s);
+SurfaceWish surfaceWish(const Session *s, uint32_t extendBottom);
 
 // vt-direct=0: never (the pixel buffers as before P3 too, copied into); =2: P3's pixel buffers, copied into.
 int directMode() {
@@ -951,14 +956,13 @@ int directMode() {
 bool directAllowed() { return directMode() == 1; }
 bool directLayout() { return directMode() != 0; }
 
-// Whether a pool surface lies as the device's CAPTURE layout does: one plane of `length` bytes from the luma's first byte, the
-// chroma at captureStride rows times captureHeight after it, both planes captureStride a row, page aligned.
+// Whether a pool surface of the stream's format lies as the device's CAPTURE layout does (VtSurface.h deviceLayout).
 bool surfaceFits(const Session *s, const SurfaceView &v, uint64_t length) {
     const bool format = s->captureP010 ? v.format == cc("x420") || v.format == cc("xf20")
                                        : v.format == 875704438 || v.format == 875704422;   // 420v, 420f
-    return format && v.planes == 2 && v.plane[0].bytesPerRow == s->captureStride && v.plane[1].bytesPerRow == s->captureStride &&
-           v.plane[1].offset == v.plane[0].offset + uint64_t(s->captureStride) * s->captureHeight &&
-           v.plane[0].offset + length <= v.size && !((v.base + v.plane[0].offset) & 4095) && !(length & 4095);
+    return format && v.planes == 2 &&
+           deviceLayout({v.base, v.size, {v.plane[0].offset, v.plane[1].offset}, {v.plane[0].bytesPerRow, v.plane[1].bytesPerRow}},
+                        s->captureStride, s->captureHeight, length);
 }
 
 // Dfub: the guest's pending pixel buffers `uuids` (taken with Dbuf, never handed over) back to its pool.
@@ -1153,7 +1157,7 @@ __attribute__((noinline)) void followStream(Session *s, bool change) {
     bool again = !r && takeStreamSize(selection[5], selection[6], change, s->width, s->height);
     if (change && s->tenBit != s->captureP010) { s->tenBit = s->captureP010; again = true; }
     const uint32_t extend = directLayout() && s->captureHeight > s->height ? s->captureHeight - s->height : 0;
-    if (!again && extend == s->extendBottom && !s->colorChanged) return;
+    if (!again && extend == s->extendBottom && !s->colorChanged && surfaceAllocation(surfaceWish(s, extend)) == s->askedAllocation) return;
     IOLog("vt %u pixel buffers again: %ux%u->%ux%u bottom %u->%u color=%u/%u/%u/%u\n", s->v4l2, width, height, s->width, s->height,
           s->extendBottom, extend, s->colorSpace, s->colorYcbcr, s->colorXfer, s->colorQuant);
     s->extendBottom = extend;
@@ -1169,6 +1173,7 @@ __attribute__((noinline)) bool setUpCapture(Session *s, bool change = false) {
     s->captureWidth = f.width;
     s->captureHeight = f.height;
     s->captureStride = f.planes[0].bytesperline ? f.planes[0].bytesperline : f.width;
+    s->captureBytes = f.planes[0].sizeimage;
     s->captureP010 = f.pixelformat == cc("010P");   // V4L2_PIX_FMT_P010
     if (f.colorspace || f.ycbcr || f.xfer || f.quantization) {
         const uint32_t nextCs = f.colorspace ? f.colorspace : s->colorSpace;
@@ -1354,6 +1359,7 @@ __attribute__((noinline)) bool emitFrame(Session *s, unsigned index, int64_t fra
         // before it is read.
         if (buffer.buffer) buffer.buffer->performOperation(kIOMemoryIncoherentIOFlush, 0, bytesused);
         copyFrame(s, buffer, surface);
+        __atomic_fetch_add(&vt_host_frames_copied, 1u, __ATOMIC_RELAXED);
         bumpSurfaceSeed(s, surface.id);
     }
     // Demt: the frame, decoded into that pixel buffer.
@@ -3149,40 +3155,24 @@ void createDecoder(Client *c, const Header &h, const uint8_t *m, uint32_t n) {
     delete p;
 }
 
+// The pixel buffers for this session's frames, with `extendBottom` rows below the picture.
+SurfaceWish surfaceWish(const Session *s, uint32_t extendBottom) {
+    const struct qcom_iris_apple_color ac = qcom_iris_v4l2_to_apple_color(
+        s->colorSpace, s->colorYcbcr, s->colorXfer, s->colorQuant);
+    // '420v'/'420f' for 8-bit, 'x420'/'xf20' for 10-bit (HDR/full-range).
+    return {s->width, s->height, extendBottom, qcom_iris_apple_pixel_format(s->tenBit, ac.full_range), s->tenBit, directLayout(),
+            ac.ycbcr_matrix, ac.color_primaries, ac.transfer_function, s->captureBytes};
+}
+
 // Dpba: the pixel buffers the guest should make for this session's frames.
 void pixelBufferAttributes(Session *s) {
     Plist *p = new Plist();
     constexpr uint32_t kDpbaCap = 1024u;
     uint8_t *buffer = static_cast<uint8_t *>(IOMallocData(kDpbaCap));
     if (!p || !buffer) { if (p) delete p; if (buffer) IOFreeData(buffer, kDpbaCap); return; }
-    const struct qcom_iris_apple_color ac = qcom_iris_v4l2_to_apple_color(
-        s->colorSpace, s->colorYcbcr, s->colorXfer, s->colorQuant);
-    // '420v'/'420f' for 8-bit, 'x420'/'xf20' for 10-bit (HDR/full-range).
-    const int format = p->integer(int64_t(qcom_iris_apple_pixel_format(s->tenBit, ac.full_range)));
-    int surfKeys[3] = {}, surfVals[3] = {};
-    unsigned surfCount = 0;
-    if (ac.ycbcr_matrix) {
-        surfKeys[surfCount] = p->string("IOSurfaceYCbCrMatrix");
-        surfVals[surfCount] = p->string(ac.ycbcr_matrix);
-        surfCount++;
-    }
-    if (ac.color_primaries) {
-        surfKeys[surfCount] = p->string("IOSurfaceColorPrimaries");
-        surfVals[surfCount] = p->string(ac.color_primaries);
-        surfCount++;
-    }
-    if (ac.transfer_function) {
-        surfKeys[surfCount] = p->string("IOSurfaceTransferFunction");
-        surfVals[surfCount] = p->string(ac.transfer_function);
-        surfCount++;
-    }
-    const int surfProps = p->dict(surfCount ? surfKeys : nullptr, surfCount ? surfVals : nullptr, surfCount);
-    const int keys[7] = {p->string("Width"), p->string("Height"), p->string("PixelFormatType"), p->string("BytesPerRowAlignment"),
-                         p->string("PlaneAlignment"), p->string("IOSurfaceProperties"), p->string("ExtendedPixelsBottom")};
-    const int values[7] = {p->integer(s->width), p->integer(s->height), p->array(&format, 1), p->integer(s->tenBit ? 64 : 128),
-                           p->integer(directLayout() ? 4096 : 256),
-                           surfProps, p->integer(s->extendBottom)};
-    const int attributes = p->dict(keys, values, s->extendBottom ? 7 : 6);
+    const SurfaceWish wish = surfaceWish(s, s->extendBottom);
+    s->askedAllocation = surfaceAllocation(wish);
+    const int attributes = surfaceAttributes(*p, wish);
     Writer w(buffer, kDpbaCap);
     w.header(cc("Dpba"), 0, s->uuid, 0);
     w.plist(cc(",pba"), *p, attributes);
@@ -3429,6 +3419,7 @@ int startSession(Session *s, const uint8_t *m, uint32_t n, bool fresh) {
     if (kernel_thread_start(workerMain, s, &s->worker) != KERN_SUCCESS) { s->workerRunning = false; return refuse(-12904); }
     thread_deallocate(s->worker);
     s->extendBottom = directLayout() ? ((s->height + 31) & ~31u) - s->height : 0;
+    s->captureBytes = 0;   // the stream's device buffer is not known before its capture setup
     pixelBufferAttributes(s);
     IOLog("vt: session %u %ux%u %c%c%c%c\n", s->v4l2, s->width, s->height, d.codec >> 24, d.codec >> 16, d.codec >> 8, d.codec);
     return 0;

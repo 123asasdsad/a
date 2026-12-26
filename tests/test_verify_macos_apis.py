@@ -84,6 +84,17 @@ class VerifyMacosApisTest(unittest.TestCase):
         self.assertFalse(vma.evaluate_serial_invariants(before, dict(after, vt=dict(after["vt"], out=50)), cases)["ok"])
         self.assertFalse(vma.evaluate_serial_invariants(before, dict(after, mic=dict(after["mic"], flushed=0)), cases)["ok"])
 
+    def test_serial_snapshot_with_copied_field(self) -> None:
+        # `video status` as Opd2515VideoProbe.cpp prints it, with the pictures copied after out=.
+        line = (
+            "[video] vt: stage=2 opens=15 msgs=773 sent=839 drop=0 | media: open=28 close=28 srcChg=2 lastAlone=0 "
+            "inQ=0 outQ=0 outDone=1500 errBuf=0 fail=0(last=0x0) | host: sess=55 in=1500 out=1500 copied=0 drop=3 skip=1 "
+            "err=0(stg=0 val=0) unk=0(0x0) rep=839\n"
+        )
+        snap = vma.parse_serial_snapshot(line)
+        self.assertEqual(snap["vt"], {"sess": 55, "in": 1500, "out": 1500, "drop": 3, "skip": 1, "err": 0})
+        self.assertEqual(snap["media"], {"open": 28, "close": 28})
+
     def test_system_health_invariants(self) -> None:
         b = {"pids": {"WindowServer": 120, "coreaudiod": 200, "VTEncoderXPCService": None, "VTDecoderXPCService": 300}, "ips_count": 2}
         a = {"pids": {"WindowServer": 120, "coreaudiod": 200, "VTEncoderXPCService": 901, "VTDecoderXPCService": 300}, "ips_count": 2}

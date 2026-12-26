@@ -50,6 +50,8 @@ BT_HOST_TEST_CPP = ROOT / "tests/bt_host_test.cpp"
 FBSNAP_HOST_TEST_CPP = ROOT / "tests/fbsnap_host_test.cpp"
 POWER_HOST_TEST_CPP = ROOT / "tests/power_host_test.cpp"
 VIDEO_HOST_TEST_CPP = ROOT / "tests/video_host_test.cpp"
+VT_HOST_HOST_TEST_CPP = ROOT / "tests/vt_host_host_test.cpp"
+SURFACE_MACOS_TEST_MM = ROOT / "tests/surface_macos_test.mm"
 TOUCH_HOST_TEST_CPP = ROOT / "tests/touch_host_test.cpp"
 TOUCH_EVAL_BENCH_CPP = ROOT / "tests/touch_eval_bench.cpp"
 KBD_HOST_TEST_CPP = ROOT / "tests/kbd_host_test.cpp"
@@ -945,6 +947,57 @@ def gate_c_host_unit_test(
                 _write_gate_c_cache(label, key, out)
             return label, "PASS", out, False
 
+    def _run_vt_host():
+        label = "vt_host_host_test"
+        iris_dir = PKG_DIR / "qcom_iris"
+        inc_dirs = [ROOT / "tests/host_shims_vt", iris_dir / "kernel", iris_dir / "include"]
+        flags = ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-O1", "-fsanitize=address,undefined"]
+        cxx = _host_cc(cxx=True)
+        deps = _collect_local_includes([VT_HOST_HOST_TEST_CPP, *sorted(inc_dirs[0].rglob("*.h"))], inc_dirs)
+        key = _compute_cache_key(label, deps, [cxx, *flags])
+        if use_cache:
+            cached = _read_gate_c_cache(label, key)
+            if cached is not None:
+                return label, "PASS", cached, True
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / label
+            incs = [arg for d in inc_dirs for arg in ("-I", str(d))]
+            c = subprocess.run([cxx, *flags, *incs, str(VT_HOST_HOST_TEST_CPP), "-lpthread", "-o", str(exe)], capture_output=True, text=True)
+            if c.returncode != 0:
+                return label, "FAIL", f"Gate C ({label}): host test compile failed:\n{c.stderr}", False
+            r = subprocess.run([str(exe)], capture_output=True, text=True)
+            if r.returncode != 0:
+                return label, "FAIL", f"Gate C ({label}): host test failed (rc={r.returncode}):\n{r.stdout}\n{r.stderr}", False
+            out = r.stdout.strip()
+            if use_cache:
+                _write_gate_c_cache(label, key, out)
+            return label, "PASS", out, False
+
+    def _run_surface():
+        label = "surface_macos_test"
+        cmd = [_host_cc(cxx=True), "-std=c++17", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-O2", str(SURFACE_MACOS_TEST_MM),
+               "-framework", "Foundation", "-framework", "CoreVideo", "-framework", "IOSurface"]
+        # It tests the CoreVideo of the Mac it runs on: a result holds for that macOS build only.
+        build = subprocess.run(["sw_vers", "-buildVersion"], capture_output=True, text=True).stdout.strip()
+        key = _compute_cache_key(label, _collect_local_includes([SURFACE_MACOS_TEST_MM], [SURFACE_MACOS_TEST_MM.parent]),
+                                 [*cmd, platform.mac_ver()[0], build])
+        if use_cache:
+            cached = _read_gate_c_cache(label, key)
+            if cached is not None:
+                return label, "PASS", cached, True
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / label
+            c = subprocess.run([*cmd, "-o", str(exe)], capture_output=True, text=True)
+            if c.returncode != 0:
+                return label, "FAIL", f"Gate C ({label}): compile failed:\n{c.stderr}", False
+            r = subprocess.run([str(exe)], capture_output=True, text=True)
+            if r.returncode != 0:
+                return label, "FAIL", f"Gate C ({label}): failed (rc={r.returncode}):\n{r.stdout}\n{r.stderr}", False
+            out = r.stdout.strip()
+            if use_cache:
+                _write_gate_c_cache(label, key, out)
+            return label, "PASS", out, False
+
     def _run_fw_replay():
         label = "fw_loader_replay_host_test"
         srcs = [
@@ -1151,6 +1204,8 @@ def gate_c_host_unit_test(
             jobs.append(_run_iris)
         if IRIS_MEDIA_HOST_TEST_CPP.is_file():
             jobs.append(_run_iris_media)
+        if VT_HOST_HOST_TEST_CPP.is_file():
+            jobs.append(_run_vt_host)
         if FW_LOADER_REPLAY_HOST_TEST_C.is_file():
             jobs.append(_run_fw_replay)
         if TFA9866_CNT_HOST_TEST_CPP.is_file():
@@ -1158,6 +1213,8 @@ def gate_c_host_unit_test(
 
     if run_macos and AUDIOX_HOST_TEST_C.is_file():
         jobs.append(_run_audiox)
+    if run_macos and SURFACE_MACOS_TEST_MM.is_file():
+        jobs.append(_run_surface)
 
     kbd_dir = ROOT / "tools/tablet/OPDTouchControl/Keyboard"
     swift_l10n = ROOT / "tools/tablet/OPDTouchControl/OPDL10n.swift"
