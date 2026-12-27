@@ -43,6 +43,9 @@ sysctl -w kern.opd2515_usbcon_reconnect=1      # DWC3 软断开重连，原地�
 sysctl -w kern.opd2515_reboot_gbl=1            # 0 按键一次性直进 GBL Fastboot (0x3d)
 sysctl -w kern.opd2515_reboot_gbl=2            # 0 按键一次性单次切回原厂 Android (0x3e，保留 BDS 默认项)
 sysctl -w kern.opd2515_reboot_gbl=3            # 普通 PSCI 复位至 BDS 默认项
+sudo sysctl -w kern.opd2515.usbnet_depth=1     # USB 网卡 en1 每次传输在每个方向最多挂几帧：默认 32（实测约 22 MB/s 到电脑、29 MB/s 到平板），1 为每轮一帧（约 1 MB/s）；1..32 立即生效，同一次开机可来回切
+                                               # 收包缓冲只按接收环的空位挂，满了主机等待，不丢帧；连续 3 个列表提前结束、或主机读了一部分后超时，自动回到 1（主机一帧没读的超时不算），重新枚举或再写这个 sysctl 后恢复
+                                               # sysctl 读回设定的深度；串口 usbnet 显示实际深度、列表数、截断、提前结束、超时和回退原因；串口 usbnet depth N 等同这个 sysctl
 ```
 
 ---

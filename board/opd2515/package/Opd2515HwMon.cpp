@@ -175,6 +175,7 @@ static struct sysctl_oid       gOidUsbOtg = {};
 static struct sysctl_oid       gOidUsbIdleTimeout = {};
 static struct sysctl_oid       gOidUsbVbusMa = {};
 static struct sysctl_oid       gOidUsbStatus = {};
+static struct sysctl_oid       gOidUsbNetDepth = {};
 static struct sysctl_oid       gOidBatteryDiag = {};
 static struct sysctl_oid       gOidKlogHead = {};
 static struct sysctl_oid       gOidKlogSize = {};
@@ -1142,6 +1143,17 @@ static int sysctlIdleStatus(struct sysctl_oid *, void *, int, struct sysctl_req 
     return sysctlDiagString(req, gIdleStatusLock, 768u, opd2515_idle_status);
 }
 
+extern "C" uint32_t sm8845_usbnet_get_depth(void);
+extern "C" int sm8845_usbnet_set_depth(uint32_t depth);
+
+static int sysctlUsbNetDepth(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int val = static_cast<int>(sm8845_usbnet_get_depth());
+    const int err = sysctl_handle_int(nullptr, &val, 0, req);
+    if (err || req->newptr == USER_ADDR_NULL) return err;
+    if (val < 1) return EINVAL;
+    return sm8845_usbnet_set_depth(static_cast<uint32_t>(val));
+}
+
 extern "C" uint32_t opd2515_battery_get_sleep_poll_ms(void);
 extern "C" int opd2515_battery_set_sleep_poll_ms(uint32_t ms);
 
@@ -1221,6 +1233,7 @@ static void registerSysctls() {
     regChild(&gOidUsbIdleTimeout, "usb_idle_timeout", kRwInt, sysctlUsbIdleTimeout, "I", "USB-C OTG idle auto-off timeout in seconds (0=off, 30..3600)");
     regChild(&gOidUsbVbusMa,   "usb_vbus_ma",  kRwInt,    sysctlUsbVbusMa,   "I", "USB-C OTG 5V VBUS current limit in mA (100..1500, <10C clamped 500)");
     regChild(&gOidUsbStatus,   "usb_status",   kRoString, sysctlUsbStatus,   "A", "USB-C OTG live role, VBUS telemetry, idle countdown, and deny mask");
+    regChild(&gOidUsbNetDepth, "usbnet_depth", kRwIntRoot, sysctlUsbNetDepth, "I", "USB-C network: frames per transfer on each bulk endpoint (32 by default, 1=one per round)");
     regChild(&gOidBatteryDiag, "battery_diag", kRoString, sysctlBatteryDiag, "A", "Battery poll progress and PMIC GLINK TX queue counters");
     regChild(&gOidKlogHead,    "klog_head",    kRoQuad,   sysctlKlogHead,    "Q", "Monotonic sm8845_usbcon kernel log byte offset");
     regChild(&gOidKlogSize,    "klog_size",    kRoInt,    sysctlKlogSize,    "I", "Active sm8845_usbcon kernel log ring capacity (bytes)");

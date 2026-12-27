@@ -1397,6 +1397,8 @@ def gate_c_host_unit_test(
     if run_portable and kpatch_test.is_file():
         kpatch_watched = [
             ROOT / "board/opd2515/patches/xnu/series",
+            ROOT / "tests/usbcon_ecmq_harness.c",
+            PKG_DIR / "Opd2515UsbNet.cpp",
             ROOT / "scripts/setup_build.sh",
             ROOT / "scripts/prepare_esp_upgrade.py",
             ROOT / "board/opd2515/scripts/build-opd2515-drivers.py",
