@@ -698,7 +698,8 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         focus.onScreenLockedDetected = { [weak self] in
             self?.redirectNativeLockToOPDUnlock(source: "secure_watch")
         }
-        focus.onScreenUnlockedDetected = {
+        focus.onScreenUnlockedDetected = { [weak self] in
+            self?.kbdController?.leaveNativeLockScreen()
             OPDUnlockDaemonClient.resetLockSwitchLatch(
                 source: "secure_watch_unlock",
                 onlyDecision: .nativeAqua
@@ -972,6 +973,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
             self.sleepHold.unlocked()
+            self.kbdController?.leaveNativeLockScreen()
             OPDUnlockDaemonClient.resetLockSwitchLatch(source: "dist_screenIsUnlocked")
         }
     }
@@ -980,6 +982,10 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         panelController?.hide()
         kbdController?.hide(animated: false, manual: false)
         guard !sleepHold.holds(now: ProcessInfo.processInfo.systemUptime) else { return }
+        if OPDUnlockDaemonClient.preferNativeAquaLockScreen {
+            kbdController?.enterNativeLockScreen()
+            return
+        }
         OPDUnlockDaemonClient.switchToLoginWindowIfAuthDBEnabled(source: source)
     }
 
