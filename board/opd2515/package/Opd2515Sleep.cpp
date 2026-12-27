@@ -640,7 +640,9 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *arg, vm
         const bool lit = (p->fromCapabilities & kIOPMSystemCapabilityGraphics) != 0u, stays = (p->toCapabilities & kIOPMSystemCapabilityGraphics) != 0u;
         gCaps = (p->fromCapabilities << 16) | (p->toCapabilities << 8) | p->changeFlags;
         if (p->changeFlags & kIOPMSystemCapabilityWillChange) {
-            if (lit && !stays && !opd2515_buttons_is_screen_off()) opd2515_buttons_screen_off_for_sleep();
+            // Also for a panel that is off already: one that is off for macOS's display stops following it, so a wake
+            // from the sleep lights it only by the power key.
+            if (lit && !stays) opd2515_buttons_screen_off_for_sleep();
             if (had && !has) goDown();
             if (!had && has && root && armcpu_sleep_stats.entries != gEntriesBefore && wokeByPerson())
                 root->claimSystemWakeEvent(root, kWakeEventSource, personName());

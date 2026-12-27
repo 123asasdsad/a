@@ -7,12 +7,151 @@
 #include "Opd2515DisplayProto.h"
 #include "OPDIdleDisplayPreferences.h"
 #include "OPDIdleDisplayStatus.h"
+#include "Opd2515MacDisplayProto.h"
+#include "OPDDisplayStateRelay.h"
 #include <stdio.h>
 #include <initializer_list>
 #include <assert.h>
+#include <string.h>
 
 namespace idle_display_tests {
 using namespace opd_idle;
+
+// The panel follows macOS's display (Opd2515MacDisplayProto.h), run the way Opd2515Buttons.cpp runs it. Times are
+// milliseconds. Returns the number of failed checks.
+namespace mac {
+using namespace opd_mac_display;
+
+// A black frame at 60 s on a panel that has been on for a minute and follows macOS's display; powerd reported the
+// display on at 1 s.
+inline BlankInput frame() { return { false, 60000u, 60000u, 60000u, { 1000u, 0u }, false, true }; }
+
+template <typename Change> Decision at(uint64_t lateMs, Change change) {
+    BlankInput in = frame();
+    in.nowMs = in.blankMs + lateMs;
+    change(in);
+    return decide(in);
+}
+inline bool is(Decision d, opd_mac_display::Action a, opd_mac_display::Why w) { return d.action == a && d.why == w; }
+
+// The slot the display's work loop and the decision's thread call share.
+struct Rig {
+    BlankSlot slot = {};
+    BlankInput in = frame();
+    uint64_t timer = 0u; // when the decision's thread call is due, 0 when it is not
+    Decision last = {};
+    uint32_t decisions = 0u;
+    void arm(uint64_t t) { if (slotArm(slot, t)) timer = t + kWaitMs; }
+    void blank(uint64_t t) { arm(t); }
+    template <typename During> void look(uint64_t now, During during) {
+        timer = 0u;
+        uint32_t arms = 0u;
+        const uint64_t t = slotPeek(slot, &arms);
+        if (t == 0u) return;
+        BlankInput d = in;
+        d.blankMs = t;
+        d.nowMs = now;
+        last = decide(d);
+        during();
+        const uint64_t next = slotSettle(slot, t, arms, last.action);
+        if (last.action == kWait) timer = now + kWaitMs;
+        else decisions++;
+        if (next != 0u) arm(next);
+    }
+    void look(uint64_t now) { look(now, [] {}); }
+    void runUntil(uint64_t until) { while (timer != 0u && timer <= until) look(timer); }
+};
+
+inline int run() {
+    int failures = 0;
+    auto check = [&](bool ok, const char *name) {
+        if (!ok) { printf("FAIL mac_display: %s\n", name); ++failures; }
+    };
+    using In = BlankInput;
+    // Display sleep or "Turn display off": powerd's off before or after the frame turns the panel off after the wait.
+    check(is(at(40u, [](In &i) { i.display.offMs = 59980u; }), kOff, kWhyReport), "off 20 ms before the frame");
+    check(is(at(600u, [](In &i) { i.display.offMs = 60550u; }), kOff, kWhyReport), "off late in the wait");
+    check(is(at(1999u, [](In &i) { i.display.offMs = 61990u; }), kOff, kWhyReport), "off just before 2 s");
+    check(at(0u, [](In &i) { i.display.offMs = 59990u; }).action == kWait &&
+          at(39u, [](In &i) { i.display.offMs = 59990u; }).action == kWait, "always waits kWaitMs");
+    check(is(at(40u, [](In &i) { i.display.offMs = 59750u; }), kOff, kWhyReport) &&
+          is(at(2000u, [](In &i) { i.display.offMs = 59749u; }), kWake, kWhyNoReport), "kOffBeforeMs bound");
+    // The login window and the desktop change places: no report. The display is woken, as before, 2 s after the frame.
+    bool waits = true;
+    for (uint64_t late = 40u; late < kReportMs; late += 40u) waits &= at(late, [](In &) {}).action == kWait;
+    check(waits && is(at(2000u, [](In &) {}), kWake, kWhyNoReport), "no report: wait, then wake at 2 s");
+    check(is(at(2000u, [](In &i) { i.display = {}; }), kWake, kWhyNoReport), "no relay at all: wake at 2 s");
+    check(is(at(600u, [](In &i) { i.display.onMs = 60550u; }), kKeep, kWhyOnAgain), "on again after the frame");
+    check(is(at(40u, [](In &i) { i.display = { 59900u, 59800u }; }), kWake, kWhyTooSoon), "off then on before the frame");
+    check(is(at(40u, [](In &i) { i.display = { 59001u, 60000u }; }), kWake, kWhyTooSoon) &&
+          is(at(40u, [](In &i) { i.display = { 59000u, 60000u }; }), kOff, kWhyReport), "off kSettleMs after an on");
+    // The first report is an off: it counts once it has stood kFirstOffHoldMs.
+    check(is(at(40u, [](In &i) { i.display = { 0u, 60000u }; }), kWait, kWhyTooSoon) &&
+          is(at(999u, [](In &i) { i.display = { 0u, 60000u }; }), kWait, kWhyTooSoon) &&
+          is(at(1000u, [](In &i) { i.display = { 0u, 60000u }; }), kOff, kWhyReport), "first off holds 1 s");
+    check(is(at(2900u, [](In &i) { i.display = { 0u, 61900u }; }), kOff, kWhyReport), "late first off past 2 s");
+    // A frame right after the panel lit up, and a panel that is off already (the existing wake path does nothing then).
+    check(is(at(40u, [](In &i) { i.sinceOnMs = 999u; i.display.offMs = 60000u; }), kWake, kWhyJustLit) &&
+          is(at(40u, [](In &i) { i.sinceOnMs = 1000u; i.display.offMs = 60000u; }), kOff, kWhyReport), "just lit");
+    check(is(at(0u, [](In &i) { i.screenOff = true; i.display.offMs = 60000u; }), kWake, kWhyPanelOff), "panel off");
+    // A video call, an external display or low-power mode: macOS's display off is not followed, the display is woken.
+    check(is(at(40u, [](In &i) { i.guarded = true; i.display.offMs = 59980u; }), kWake, kWhyGuarded) &&
+          at(40u, [](In &i) { i.guarded = true; }).action == kWait &&
+          is(at(600u, [](In &i) { i.guarded = true; i.display.onMs = 60550u; }), kKeep, kWhyOnAgain), "guards");
+    // The switch off (the default): every frame wakes macOS's display at once, as on a kernel without the switch.
+    check(is(at(0u, [](In &i) { i.follows = false; i.display.offMs = 59980u; }), kWake, kWhyNotFollowing) &&
+          is(at(40u, [](In &i) { i.follows = false; i.display.offMs = 59980u; }), kWake, kWhyNotFollowing) &&
+          is(at(0u, [](In &i) { i.follows = false; }), kWake, kWhyNotFollowing), "not following: wake at once");
+    check(!follows(false, -1) && !follows(false, 0) && !follows(true, -1) && follows(true, 0) && follows(true, 1),
+          "follows once switched on and reported");
+    // The touch driver's keepalive: as set while the panel does not follow; while it follows, only under a guard.
+    check(keepaliveSent(false, false) && keepaliveSent(false, true) && keepaliveSent(true, true) &&
+          !keepaliveSent(true, false), "keepalive");
+    bool names = strcmp(whyName(kWhyCount), "?") == 0 && strcmp(actionName(kOff), "OFF") == 0;
+    for (uint32_t a = 0; a < kWhyCount; ++a)
+        for (uint32_t b = 0; b < a; ++b) names &= strcmp(whyName(a), whyName(b)) != 0;
+    check(names, "every reason has its own name");
+
+    // Frames that come in the wait leave the first frame in the slot; its decision covers them.
+    Rig r;
+    r.in.display = { 0u, 59900u };
+    r.blank(60000u);
+    check(r.slot.at == 60000u && r.timer == 60040u, "first frame arms the slot");
+    r.runUntil(60400u);
+    r.look(r.timer, [&] { r.blank(60420u); });
+    for (uint64_t t = 60500u; t < 60900u; t += 7u) r.blank(t);
+    check(r.last.action == kWait && r.slot.at == 60000u && r.slot.latest == 60899u, "later frames do not replace it");
+    r.runUntil(61000u);
+    check(is(r.last, kOff, kWhyReport) && r.decisions == 1u && r.slot.at == 0u && r.timer == 0u, "one final decision");
+    // A frame that comes while a final decision is being made gets one of its own.
+    Rig k;
+    k.blank(60000u);
+    k.in.display.onMs = 60100u;
+    k.look(60140u, [&] { k.blank(60141u); });
+    check(k.last.action == kKeep && k.slot.at == 60141u && k.timer == 60181u, "frame during the decision re-arms");
+    k.runUntil(62141u);
+    check(is(k.last, kWake, kWhyNoReport) && k.decisions == 2u && k.slot.at == 0u, "its own decision follows");
+
+    // opd-unlockd's writes: only a change is an event.
+    Report rep = {};
+    check(rep.state == -1 && !relights(rep.state, false), "nothing before the first write");
+    check(reportNote(rep, true, 300u) && !reportNote(rep, true, 310u) && rep.onAt == 300u && rep.ons == 1u,
+          "a repeated on is no event");
+    check(reportNote(rep, false, 400u) && !reportNote(rep, false, 410u) && rep.offAt == 400u && rep.offs == 1u &&
+          rep.state == 0 && !relights(rep.state, false), "off");
+    check(reportNote(rep, true, 500u) && relights(rep.state, false) && !relights(rep.state, true), "on relights unless covered");
+    // A write of opd-unlockd is counted; a repeated state changes nothing.
+    Report w = {};
+    check(reportWrite(w, true, 100u) && !reportWrite(w, true, 110u) && w.writes == 2u, "the first write, an on");
+    check(reportWrite(w, false, 200u) && !reportWrite(w, false, 210u) && w.offs == 1u && w.writes == 4u, "later writes");
+
+    // What opd-unlockd writes for powerd's state; at its start an off is not written.
+    using namespace opd_display_state;
+    check(valueToWrite(0u, false) == kOn && valueToWrite(3u, false) == opd_display_state::kOff && valueToWrite(0u, true) == kOn &&
+          valueToWrite(3u, true) == kNothing && valueToWrite(1u, false) == kNothing, "relay values");
+    return failures;
+}
+} // namespace mac
 
 inline void testTransitions(Sample v) {
     Policy p;
@@ -395,7 +534,9 @@ inline int run() {
     check(50, readStatus(EIO, 0, false, 1), "no retry on other errors");
     check(51, readStatus(EBUSY, 0, true, 2), "reject unterminated retry without publishing it");
     printf("idle_display_host_test: %d/51 passed\n", 51 - failures);
-    return failures ? 1 : 0;
+    const int macFailures = mac::run();
+    printf("mac_display_host_test: %s\n", macFailures ? "FAILED" : "all passed");
+    return failures || macFailures ? 1 : 0;
 }
 
 } // namespace idle_display_tests

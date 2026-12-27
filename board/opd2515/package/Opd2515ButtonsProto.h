@@ -142,4 +142,19 @@ inline uint32_t recommendedButtonPollMs(bool debouncing,
     return 25u;
 }
 
+// macOS's display on lights the panel only if it went off for macOS's display off and has not changed since: the power
+// key changes it, and macOS never undoes that. `epoch` counts the panel's changes, from 1 for the first; `macOffEpoch`
+// is the count after the latest one made for macOS, 0 before the first.
+constexpr bool macLightsPanel(bool screenOff, uint64_t macOffEpoch, uint64_t epoch) {
+    return screenOff && macOffEpoch != 0u && macOffEpoch == epoch;
+}
+
+// `macOffEpoch` after a request for the panel, set before anybody hears of the change. A change marks the new epoch when
+// it is an off for macOS, and clears the mark otherwise. A request to turn off a panel that is off already for another
+// reason (the cover closes, the system goes to sleep) clears it too: macOS's display on must not light the panel then,
+// and opd-sleepd looks at the panel again (the caller announces that change).
+constexpr uint64_t macOffAfter(uint64_t macOffEpoch, bool wantOff, bool wasOff, bool forMac, uint64_t newEpoch) {
+    return wantOff != wasOff ? (wantOff && forMac ? newEpoch : 0u) : (wantOff && !forMac ? 0u : macOffEpoch);
+}
+
 } // namespace opd2515_buttons

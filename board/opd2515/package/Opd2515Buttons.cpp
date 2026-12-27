@@ -21,6 +21,7 @@
 #include <IOKit/IOLocks.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
 #include <sys/errno.h>
@@ -30,6 +31,7 @@
 #include "Opd2515Sensors.h"
 #include "Opd2515Camera.h"
 #include "Opd2515ButtonsProto.h"
+#include "Opd2515MacDisplayProto.h"
 
 extern "C" {
 int  reboot_kernel(int howto, char *message);
@@ -109,7 +111,7 @@ volatile uint32_t gSavedKeepalive = 45u;
 // Low two bits are the mode. Off -> on invalidates old work, including
 // a lock intent in flight when the mode changes twice between polls.
 uint64_t gModeToken = opd_idle::kDefaultMode;
-uint64_t gScreenEpoch = 0, gLastWakeAbs = 0, gLastButtonAbs = 0;
+uint64_t gScreenEpoch = 0, gMacOffEpoch = 0, gLastWakeAbs = 0, gLastButtonAbs = 0; // gMacOffEpoch: macOffAfter()
 uint32_t gInputBusy = 0, gIdleBusy = 0, gManualTransitions = 0;
 uint32_t gEnqueued = 0, gApplied = 0, gFailed = 0, gRejected = 0, gLastReject = 0;
 opd_idle::Request gIdleRequest = {}; // one owner from reservation through worker exit
@@ -330,13 +332,26 @@ extern "C" void opd2515_buttons_set_screen_off(int off, const char *reason);
 extern "C" int opd2515_sleep_screen_later(void);   // Opd2515Sleep.cpp
 extern "C" int  opd2515_buttons_is_screen_off(void);
 extern "C" int  opd2515_buttons_is_sleep_paced(void);
+extern "C" int  opd2515_buttons_mac_follow_set(int32_t on);
 
-// Caller owns gScreenLock for the entire transition. skipLock: the idle worker, for which the daemon
-// has already confirmed a locked session, and a system sleep.
-bool applyScreenOffHardwareLocked(bool wantOff, const char *reason, bool skipLock) {
+// Caller owns gScreenLock for the entire transition. quiet: macOS gets no lock request and no wake key. The idle
+// worker's daemon has already confirmed a locked session; for a system sleep and for macOS's own display off and on,
+// macOS decides by itself, and either input would count as user activity. forMac: an off because macOS turned its
+// display off; the mark (opd2515_buttons::macOffAfter) is set before screen_wait announces the change.
+bool applyScreenOffHardwareLocked(bool wantOff, const char *reason, bool quiet, bool forMac = false) {
     const bool wasOff = (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0u);
-    if (wantOff == wasOff) return false;
+    const uint64_t mark = __atomic_load_n(&gMacOffEpoch, __ATOMIC_ACQUIRE);
+    if (wantOff == wasOff) {
+        const uint64_t cleared = opd2515_buttons::macOffAfter(mark, wantOff, wasOff, forMac, 0u);
+        if (cleared != mark) {
+            __atomic_store_n(&gMacOffEpoch, cleared, __ATOMIC_RELEASE);
+            screenChanged();
+            if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[%s] screen stays off, no longer for macOS\r\n", reason ? reason : "btn");
+        }
+        return false;
+    }
     const uint64_t epoch = __atomic_add_fetch(&gScreenEpoch, 1ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&gMacOffEpoch, opd2515_buttons::macOffAfter(mark, wantOff, wasOff, forMac, epoch), __ATOMIC_RELEASE);
     bool panelOk;
     const char *src = reason ? reason : "btn";
     if (wantOff) {
@@ -345,13 +360,13 @@ bool applyScreenOffHardwareLocked(bool wantOff, const char *reason, bool skipLoc
         __atomic_store_n(&gScreenOffSinceAbs, mach_absolute_time(), __ATOMIC_RELEASE);
         __atomic_store_n(&gScreenOff, 1u, __ATOMIC_RELEASE);
         opd2515_kbd_set_keepalive(0u);
-        bool usedUnlockAction = !skipLock && (opd2515_touch_ctrl_active() != 0);
+        bool usedUnlockAction = !quiet && (opd2515_touch_ctrl_active() != 0);
         if (usedUnlockAction) {
             // Path 2B: let OPDTouchControl invoke SACSwitchToLoginWindow() (when OPDUnlock ON)
             // or SACLockScreenImmediate() (when OFF) — avoids Ctrl+Cmd+Q double-lock!
             opd2515_touch_post_lock_action();
             IOSleep(150);
-        } else if (!skipLock) {
+        } else if (!quiet) {
             opd2515_hid_key_tap(0x09u, 0x14u); // Fallback Ctrl+Cmd+Q lock screen
         }
         opd2515_touch_set_sleep(1);
@@ -364,7 +379,7 @@ bool applyScreenOffHardwareLocked(bool wantOff, const char *reason, bool skipLoc
         screenChanged();
         if (gBtn.logEdges) {
             sm8845_usbcon_printf("\r\n[%s] SCREEN OFF (%s + panel sleep requested + touch/IMU paused)\r\n",
-                                 src, skipLock ? "lock left to macOS" : usedUnlockAction ? "OPDUnlock Path2B" : "Ctrl+Cmd+Q");
+                                 src, quiet ? "lock left to macOS" : usedUnlockAction ? "OPDUnlock Path2B" : "Ctrl+Cmd+Q");
         }
     } else {
         if (opd2515_sleep_screen_later() != 0) return true;   // its parts are being switched off right now
@@ -379,21 +394,21 @@ bool applyScreenOffHardwareLocked(bool wantOff, const char *reason, bool skipLoc
         opd2515_penchg_set_screen_on(1);   // Switch MT5806 back to fast scan while screen is on
         opd2515_flash_set_screen_off(0);   // Re-allow rear torch when screen is on
         opd2515_dp_set_screen_off(0);      // Resume external DP display if still connected
-        opd2515_kbd_send_wake();           // Full macOS display wake
+        if (!quiet) opd2515_kbd_send_wake(); // Full macOS display wake
         screenChanged();
         if (gBtn.logEdges) {
-            sm8845_usbcon_printf("\r\n[%s] SCREEN ON (panelOk=%u + IMU resumed + full wake)\r\n", src, panelOk);
+            sm8845_usbcon_printf("\r\n[%s] SCREEN ON (panelOk=%u + IMU resumed%s)\r\n", src, panelOk, quiet ? "" : " + full wake");
         }
     }
     return panelOk;
 }
 
-void applyScreenOffState(bool wantOff, const char *reason, bool skipLock = false) {
+void applyScreenOffState(bool wantOff, const char *reason, bool quiet = false) {
     if (!gScreenLock) return;
     __atomic_fetch_add(&gManualTransitions, 1u, __ATOMIC_ACQ_REL);
     recordInput(); // invalidate any stale request, including a redundant Hall wake
     IOLockLock(gScreenLock);
-    applyScreenOffHardwareLocked(wantOff, reason, skipLock);
+    applyScreenOffHardwareLocked(wantOff, reason, quiet);
     IOLockUnlock(gScreenLock);
     __atomic_fetch_sub(&gManualTransitions, 1u, __ATOMIC_RELEASE);
 }
@@ -450,6 +465,7 @@ void idleWorker(void *, wait_result_t) {
     } else {
         const auto why = checkIdle(gIdleRequest, camera);
         if (why == opd_idle::Reject::None) {
+            // An alternative to macOS's display sleep, which reads the same time (Opd2515MacDisplayProto.h).
             const bool ok = applyScreenOffHardwareLocked(true, "idle", true);
             __atomic_fetch_add(ok ? &gApplied : &gFailed, 1u, __ATOMIC_RELAXED);
         } else {
@@ -805,10 +821,21 @@ int opd2515BtnUsbconCmd(const char *line) {
         launchCmd(kCmdIdleStatus);
         return 1;
     }
+    if (strncmp(arg, "macos ", 6) == 0) {
+        if (strcmp(arg + 6, "off") == 0) (void)opd2515_buttons_mac_follow_set(0);
+        else if (strcmp(arg + 6, "on") == 0) (void)opd2515_buttons_mac_follow_set(1);
+        else if (strcmp(arg + 6, "status") != 0) {
+            sm8845_usbcon_printf("\r\n[btn] usage: btn macos off|on|status\r\n");
+            return 1;
+        }
+        launchCmd(kCmdIdleStatus);
+        return 1;
+    }
     if (strcmp(arg, "help") == 0) {
         sm8845_usbcon_printf(
             "\r\n[btn] SPMI v8.0 physical button commands (Power / Vol+ / Vol-):\r\n"
             "  btn idle off|observe|on|status - idle display policy (default off)\r\n"
+            "  btn macos off|on|status - the panel follows macOS's display off and on (default off)\r\n"
             "  btn status       - show discovered APIDs & press counters (0 writes)\r\n"
             "  btn scan         - list SID0/SID1 PON & GPIO APIDs in chnl_map (0 writes)\r\n"
             "  btn probe        - read TYPE/SUBTYPE/RT_STS via SPMI v8 Observer\r\n"
@@ -900,8 +927,216 @@ extern "C" void opd2515_buttons_set_screen_off(int off, const char *reason) {
 
 // macOS has switched the display off for a sleep and locked the session as its settings say. Our own lock is a key or a switch to the login window:
 // both count as somebody's activity and would end the sleep.
+// On the way into system sleep, also with the panel off already: a panel off for macOS then stops following macOS. Any
+// other panel that is off is left alone.
 extern "C" void opd2515_buttons_screen_off_for_sleep(void) {
+    if (opd2515_buttons_is_screen_off() && __atomic_load_n(&gMacOffEpoch, __ATOMIC_ACQUIRE) == 0u) return;
     applyScreenOffState(true, "sleep", true);
+}
+
+// macOS turned its display off or on again. Off sends no lock request: the lock keys count as user activity, which
+// can light macOS's display behind the dark panel, and macOS locks by itself as set in System Settings. On sends no wake
+// key and applies only to a panel that went off for macOS and has not changed since (macLightsPanel), so it never
+// undoes the power key. The caller keeps a panel under a closed cover off. True: the panel changed.
+extern "C" bool opd2515_buttons_follow_mac_display(bool on) {
+    if (!gScreenLock) return false;
+    __atomic_fetch_add(&gManualTransitions, 1u, __ATOMIC_ACQ_REL);
+    IOLockLock(gScreenLock);
+    const bool off = __atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0u;
+    const bool change = on ? opd2515_buttons::macLightsPanel(off, gMacOffEpoch, __atomic_load_n(&gScreenEpoch, __ATOMIC_ACQUIRE))
+                           : !off;
+    if (change) {
+        recordInput(); // invalidate a pending idle request
+        applyScreenOffHardwareLocked(!on, "macos", true, !on);
+    }
+    IOLockUnlock(gScreenLock);
+    __atomic_fetch_sub(&gManualTransitions, 1u, __ATOMIC_RELEASE);
+    return change;
+}
+
+// The panel follows macOS's display (Opd2515MacDisplayProto.h) once kern.opd2515.mac_display_follow is on and
+// opd-unlockd has reported powerd's display state; until then every black frame that the display driver keeps off the
+// screen wakes macOS's display at once.
+extern "C" void opd2515_fb_notify_blank_suppressed(void);   // LegacyDisplayProbe.cpp: the wake, with its own checks
+extern "C" void native_legacy_draw_kept_blank(void);         // NativeLegacyDisplay: draws a kept black frame; may block
+extern "C" void opd2515_kbd_keepalive_send(void);            // Opd2515TouchHid.cpp
+
+namespace {
+bool macFollows();
+}
+
+// Whether the panel is off because macOS turned its display off, and nothing changed it since; 0 while the panel does
+// not follow macOS's display.
+extern "C" int opd2515_buttons_off_for_mac(void) {
+    return macFollows() && opd2515_buttons::macLightsPanel(__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0u,
+                                           __atomic_load_n(&gMacOffEpoch, __ATOMIC_ACQUIRE),
+                                           __atomic_load_n(&gScreenEpoch, __ATOMIC_ACQUIRE)) ? 1 : 0;
+}
+
+namespace {
+
+struct MacDisplay {
+    thread_call_t decide;  // published by the first report; the display's work loop must not allocate
+    thread_call_t relight;
+    thread_call_t hold;    // a keepalive that is due (opd2515_buttons_keepalive_for_mac)
+    opd_mac_display::BlankSlot waiting;
+    opd_mac_display::Report report;
+    uint32_t enabled;      // kern.opd2515.mac_display_follow, off by default
+    uint32_t offs, relights, wakes, keeps, keepSent, keepHeldOff;
+};
+MacDisplay gMac = {}; // constant-initialized: no static constructor runs in this object
+
+bool macFollows() {
+    return opd_mac_display::follows(__atomic_load_n(&gMac.enabled, __ATOMIC_ACQUIRE) != 0u,
+                                    __atomic_load_n(&gMac.report.state, __ATOMIC_ACQUIRE));
+}
+
+// #57's guards (idleHardware): a video call, an external display or low-power mode keeps the panel and its parts on.
+bool macGuarded() {
+    return opd2515_dp_has_active_display() != 0 || cameraActive() || opd2515_lpm_is_sleeping() != 0;
+}
+
+void macHold(thread_call_param_t, thread_call_param_t) {
+    if (opd_mac_display::keepaliveSent(macFollows(), macGuarded())) {
+        opd2515_kbd_keepalive_send();
+        __atomic_fetch_add(&gMac.keepSent, 1u, __ATOMIC_RELAXED);
+    } else {
+        __atomic_fetch_add(&gMac.keepHeldOff, 1u, __ATOMIC_RELAXED);
+    }
+}
+
+opd_mac_display::Signal macSignal() {
+    const uint64_t on = __atomic_load_n(&gMac.report.onAt, __ATOMIC_ACQUIRE);
+    const uint64_t off = __atomic_load_n(&gMac.report.offAt, __ATOMIC_ACQUIRE);
+    return { on ? idleMs(on) : 0u, off ? idleMs(off) : 0u };
+}
+
+void macLater(thread_call_t call) {
+    uint64_t wait = 0u;
+    nanoseconds_to_absolutetime(opd_mac_display::kWaitMs * NSEC_PER_MSEC, &wait);
+    (void)thread_call_enter_delayed(call, mach_absolute_time() + wait);
+}
+
+// One black frame waits at a time (opd_mac_display::BlankSlot).
+void macArm(uint64_t blankAt) {
+    if (opd_mac_display::slotArm(gMac.waiting, blankAt)) macLater(__atomic_load_n(&gMac.decide, __ATOMIC_ACQUIRE));
+}
+
+void macRelight(thread_call_param_t, thread_call_param_t) {
+    uint8_t enabled = 0, closed = 0;
+    opd2515_sensors_get_telemetry(nullptr, nullptr, nullptr, nullptr, &enabled, &closed);
+    if (macFollows() && opd_mac_display::relights(__atomic_load_n(&gMac.report.state, __ATOMIC_ACQUIRE), enabled && closed) &&
+        opd2515_buttons_follow_mac_display(true)) {
+        __atomic_fetch_add(&gMac.relights, 1u, __ATOMIC_RELAXED);
+    }
+}
+
+void macDecide(thread_call_param_t, thread_call_param_t) {
+    uint32_t arms = 0u;
+    const uint64_t blankAt = opd_mac_display::slotPeek(gMac.waiting, &arms);
+    if (blankAt == 0u) return;
+    const uint64_t now = mach_absolute_time();
+    const uint64_t lit = __atomic_load_n(&gLastWakeAbs, __ATOMIC_ACQUIRE);
+    const opd_mac_display::BlankInput in = {
+        opd2515_buttons_is_screen_off() != 0, blankAt > lit ? idleMs(blankAt - lit) : 0u, idleMs(now), idleMs(blankAt),
+        macSignal(), macGuarded(), macFollows(),
+    };
+    const opd_mac_display::Decision d = opd_mac_display::decide(in);
+    const uint64_t next = opd_mac_display::slotSettle(gMac.waiting, blankAt, arms, d.action);
+    switch (d.action) {
+    case opd_mac_display::kOff:
+        // The screen still holds the picture from before the black frame; the panel must not show it when it goes on.
+        // Drawn only while direct scan-out runs (NativeLegacyDisplay's gDirectDisplay: started, dpu-scanout 2, not
+        // revoked) with the boot framebuffer on screen; otherwise the picture stays, and a power-key wake can show it
+        // until WindowServer draws again.
+        native_legacy_draw_kept_blank();
+        if (opd2515_buttons_follow_mac_display(false)) __atomic_fetch_add(&gMac.offs, 1u, __ATOMIC_RELAXED);
+        // powerd may have reported the display on while the panel went off.
+        if (__atomic_load_n(&gMac.report.state, __ATOMIC_ACQUIRE) == 1) macRelight(nullptr, nullptr);
+        break;
+    case opd_mac_display::kWait:
+        macLater(__atomic_load_n(&gMac.decide, __ATOMIC_ACQUIRE)); // the same frame keeps the slot
+        break;
+    case opd_mac_display::kWake:
+        __atomic_fetch_add(&gMac.wakes, 1u, __ATOMIC_RELAXED);
+        opd2515_fb_notify_blank_suppressed();
+        break;
+    case opd_mac_display::kKeep:
+        __atomic_fetch_add(&gMac.keeps, 1u, __ATOMIC_RELAXED);
+        break;
+    }
+    if (d.action != opd_mac_display::kWait && gBtn.logEdges) {
+        sm8845_usbcon_printf("\r\n[macos] black frame %llums ago: %s (%s)\r\n",
+                             (unsigned long long)(in.nowMs - in.blankMs), opd_mac_display::actionName(d.action),
+                             opd_mac_display::whyName(d.why));
+    }
+    if (next != 0u) macArm(next);
+}
+
+} // namespace
+
+// WindowServer swapped a black frame that the display driver kept off the screen. Runs on the display's work loop, so
+// it must not block.
+extern "C" void opd2515_buttons_blank_kept(void) {
+    if (!__atomic_load_n(&gMac.decide, __ATOMIC_ACQUIRE) || !macFollows() || opd2515_buttons_is_screen_off()) {
+        opd2515_fb_notify_blank_suppressed();
+        return;
+    }
+    macArm(mach_absolute_time());
+}
+
+// kern.opd2515.mac_display, written by opd-unlockd: powerd's display state, 0 = off, 1 = on.
+extern "C" int opd2515_buttons_mac_display_set(int32_t on) {
+    if (on != 0 && on != 1) return EINVAL;
+    if (!__atomic_load_n(&gMac.decide, __ATOMIC_ACQUIRE)) {
+        // ONCE: a call never runs beside itself; macDecide schedules its own next look.
+        thread_call_t relight = thread_call_allocate_with_options(macRelight, nullptr, THREAD_CALL_PRIORITY_HIGH,
+                                                                  THREAD_CALL_OPTIONS_ONCE);
+        thread_call_t decide = thread_call_allocate_with_options(macDecide, nullptr, THREAD_CALL_PRIORITY_HIGH,
+                                                                 THREAD_CALL_OPTIONS_ONCE);
+        thread_call_t hold = thread_call_allocate_with_options(macHold, nullptr, THREAD_CALL_PRIORITY_HIGH,
+                                                               THREAD_CALL_OPTIONS_ONCE);
+        thread_call_t none = nullptr;
+        if (!relight || !decide || !hold ||
+            !__atomic_compare_exchange_n(&gMac.relight, &none, relight, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (relight) thread_call_free(relight);
+            if (decide) thread_call_free(decide);
+            if (hold) thread_call_free(hold);
+            if (!none) return ENOMEM; // allocation failed and nobody else set it up
+        } else {
+            __atomic_store_n(&gMac.hold, hold, __ATOMIC_RELEASE);
+            __atomic_store_n(&gMac.decide, decide, __ATOMIC_RELEASE);
+        }
+    }
+    const bool changed = opd_mac_display::reportWrite(gMac.report, on != 0, mach_absolute_time());
+    thread_call_t relight = __atomic_load_n(&gMac.relight, __ATOMIC_ACQUIRE);
+    if (changed && on && relight) (void)thread_call_enter(relight);
+    return 0;
+}
+
+// The touch driver's keepalive is due. While the panel follows macOS's display, it goes to macOS only while the camera,
+// an external display or low-power mode is in use (opd_mac_display::keepaliveSent), decided on a thread call because
+// the camera's check may block. True: the keepalive is left to that call.
+extern "C" bool opd2515_buttons_keepalive_for_mac(void) {
+    thread_call_t hold = __atomic_load_n(&gMac.hold, __ATOMIC_ACQUIRE);
+    if (!hold || !macFollows()) return false;
+    (void)thread_call_enter(hold);
+    return true;
+}
+
+// kern.opd2515.mac_display_follow and `btn macos`: 1 = the panel follows macOS's display, 0 = it does not (default).
+extern "C" int opd2515_buttons_mac_follow_set(int32_t on) {
+    if (on != 0 && on != 1) return EINVAL;
+    __atomic_store_n(&gMac.enabled, static_cast<uint32_t>(on), __ATOMIC_RELEASE);
+    return 0;
+}
+extern "C" int32_t opd2515_buttons_mac_follow_get(void) {
+    return static_cast<int32_t>(__atomic_load_n(&gMac.enabled, __ATOMIC_ACQUIRE));
+}
+
+// -1 until opd-unlockd's first write.
+extern "C" int32_t opd2515_buttons_mac_display_state(void) {
+    return __atomic_load_n(&gMac.report.state, __ATOMIC_ACQUIRE);
 }
 
 extern "C" void opd2515_buttons_sleep_begin(void) {
@@ -1042,12 +1277,25 @@ extern "C" void opd2515_idle_status(char *buf, uint32_t size) {
                         opd_idle::panelSleepComplete(p.dcsMask, p.enterMask, p.activeMask);
     const uint32_t last = __atomic_load_n(&gLastReject, __ATOMIC_ACQUIRE);
     const char *reason = last < sizeof(reasons) / sizeof(reasons[0]) ? reasons[last] : "unknown";
-    snprintf(buf + offset, size - offset,
+    const int m = snprintf(buf + offset, size - offset,
         "dcsOk=%u dcsMask=0x%x sleepIn=%u ulpsMask=0x%x enterMask=0x%x ulpsOk=%u "
         "ulpsEnters=%u ulpsExits=%u lastFailure=%s panelEpoch=%llu "
-        "idleEnqueued=%u idleApplied=%u idleFailed=%u idleRejected=%u lastReject=%s",
+        "idleEnqueued=%u idleApplied=%u idleFailed=%u idleRejected=%u lastReject=%s ",
         dcsOk, p.dcsMask, p.sleepIn, p.activeMask, p.enterMask, ulpsOk,
         p.enterCount, p.exitCount, p.lastFailure, p.epoch, __atomic_load_n(&gEnqueued, __ATOMIC_RELAXED),
         __atomic_load_n(&gApplied, __ATOMIC_RELAXED), __atomic_load_n(&gFailed, __ATOMIC_RELAXED),
         __atomic_load_n(&gRejected, __ATOMIC_RELAXED), reason);
+    if (m < 0 || static_cast<uint32_t>(m) >= size - offset) return;
+    const opd_mac_display::Report &r = gMac.report;
+    // The panel and macOS's display: powerd's state and its changes as opd-unlockd writes them, and what became of the
+    // black frames (Opd2515MacDisplayProto.h).
+    snprintf(buf + offset + m, size - offset - m,
+        "macFollow=%u mac=%d macWrites=%u macOns=%u macOffs=%u offForMac=%u blankOff=%u blankWake=%u blankKeep=%u "
+        "macRelights=%u keepSent=%u keepHeldOff=%u",
+        __atomic_load_n(&gMac.enabled, __ATOMIC_ACQUIRE), __atomic_load_n(&r.state, __ATOMIC_ACQUIRE), __atomic_load_n(&r.writes, __ATOMIC_RELAXED),
+        __atomic_load_n(&r.ons, __ATOMIC_RELAXED), __atomic_load_n(&r.offs, __ATOMIC_RELAXED),
+        opd2515_buttons_off_for_mac(),
+        __atomic_load_n(&gMac.offs, __ATOMIC_RELAXED), __atomic_load_n(&gMac.wakes, __ATOMIC_RELAXED),
+        __atomic_load_n(&gMac.keeps, __ATOMIC_RELAXED), __atomic_load_n(&gMac.relights, __ATOMIC_RELAXED),
+        __atomic_load_n(&gMac.keepSent, __ATOMIC_RELAXED), __atomic_load_n(&gMac.keepHeldOff, __ATOMIC_RELAXED));
 }
