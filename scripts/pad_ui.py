@@ -1889,16 +1889,23 @@ class PadUI:
         self._ssh_check(cmd, timeout=15.0, desc=f"open {t}")
         return {"ok": True, "target": t, "mode": "app" if use_app else "open"}
 
-    def frontmost(self) -> dict[str, Any]:
-        """Return frontmost application name, bundle id, pid, and front window title (if permitted)."""
-        script = (
-            'FRONT=$(/usr/bin/lsappinfo front 2>/dev/null || true); '
-            'INFO=$(/usr/bin/lsappinfo info "$FRONT" 2>/dev/null | head -n 8 || true); '
-            'printf "%s\\n---WIN---\\n" "$INFO"; '
-            '/usr/bin/osascript -e \'tell application "System Events" to try\' '
-            '-e \'name of front window of (first application process whose frontmost is true)\' '
-            '-e \'on error\' -e \'""\' -e \'end try\' 2>/dev/null || true'
-        )
+    def frontmost(self, include_window: bool = True) -> dict[str, Any]:
+        """Return frontmost application name, bundle id, pid, and optionally front window title."""
+        if include_window:
+            script = (
+                'FRONT=$(/usr/bin/lsappinfo front 2>/dev/null || true); '
+                'INFO=$(/usr/bin/lsappinfo info "$FRONT" 2>/dev/null | head -n 8 || true); '
+                'printf "%s\\n---WIN---\\n" "$INFO"; '
+                '/usr/bin/osascript -e \'tell application "System Events" to try\' '
+                '-e \'name of front window of (first application process whose frontmost is true)\' '
+                '-e \'on error\' -e \'""\' -e \'end try\' 2>/dev/null || true'
+            )
+        else:
+            script = (
+                'FRONT=$(/usr/bin/lsappinfo front 2>/dev/null || true); '
+                'INFO=$(/usr/bin/lsappinfo info "$FRONT" 2>/dev/null | head -n 8 || true); '
+                'printf "%s\\n---WIN---\\n" "$INFO"'
+            )
         out = self._ssh_check(script, timeout=10.0, desc="frontmost")
         info_part, _, win_part = out.partition("---WIN---")
         app = None
@@ -1918,7 +1925,7 @@ class PadUI:
         if m_pid:
             pid = int(m_pid.group(1))
         window = win_part.strip() or None
-        if not app:
+        if not app and include_window:
             # Fallback to osascript app name if lsappinfo returned nothing.
             rc, oa, _ = self.ssh_exec(
                 '/usr/bin/osascript -e \'tell application "System Events" to name of first application process whose frontmost is true\' 2>/dev/null || true',
@@ -1932,6 +1939,50 @@ class PadUI:
             "pid": pid,
             "window": window,
         }
+
+    def measure_app_switch(
+        self,
+        app: str,
+        bundle_id: str | None = None,
+        timeout_s: float = 6.0,
+    ) -> dict[str, Any]:
+        """Measure true on-device `open -a` -> `lsappinfo` frontmost confirmation latency (ms).
+
+        Runs inside a single on-device Python invocation to eliminate host SSH round-trip
+        and `osascript System Events` (~228ms) harness distortion, aligning 1:1 with Android
+        on-device `am start` timing.
+        """
+        py = (
+            "import json, re, subprocess, sys, time\n"
+            "app, bid, dl_s = sys.argv[1], sys.argv[2], float(sys.argv[3])\n"
+            "t0 = time.monotonic()\n"
+            "subprocess.run(['/usr/bin/open', '-a', app], check=False)\n"
+            "t1 = time.monotonic()\n"
+            "matched = False; got_app = None; got_bid = None\n"
+            "deadline = t0 + dl_s\n"
+            "while time.monotonic() < deadline:\n"
+            "  front = subprocess.run(['/usr/bin/lsappinfo', 'front'], capture_output=True, text=True).stdout.strip()\n"
+            "  info = subprocess.run(['/usr/bin/lsappinfo', 'info', front], capture_output=True, text=True).stdout if front else ''\n"
+            "  mb = re.search(r'(?:\"CFBundleIdentifier\"|bundleID)\\s*=\\s*\"([^\"]*)\"', info)\n"
+            "  mn = re.search(r'\"LSDisplayName\"\\s*=\\s*\"([^\"]*)\"', info) or re.search(r'^\\s*\"([^\"]+)\"\\s+ASN:', info, re.M)\n"
+            "  got_bid = mb.group(1) if mb else None\n"
+            "  got_app = mn.group(1) if mn else None\n"
+            "  if (bid and got_bid and got_bid.lower() == bid.lower()) or (got_app and app.lower() in got_app.lower()):\n"
+            "    matched = True; break\n"
+            "  time.sleep(0.01)\n"
+            "t2 = time.monotonic()\n"
+            "print(json.dumps({'ok': matched, 'switch_ms': round((t2-t0)*1000.0, 1), 'open_ms': round((t1-t0)*1000.0, 1), 'confirm_ms': round((t2-t1)*1000.0, 1), 'app': got_app, 'bundle_id': got_bid}))\n"
+        )
+        cmd = (
+            f"python3 -c {shlex.quote(py)} "
+            f"{shlex.quote(app)} {shlex.quote(bundle_id or '')} {timeout_s:.2f}"
+        )
+        out = self._ssh_check(cmd, timeout=timeout_s + 5.0, desc=f"measure_app_switch:{app}")
+        for line in reversed(out.splitlines()):
+            s = line.strip()
+            if s.startswith("{") and s.endswith("}"):
+                return json.loads(s)
+        return {"ok": False, "switch_ms": None, "app": None, "bundle_id": None}
 
     def agent_snap(self) -> dict[str, Any]:
         """Run `opd-agent snap` (or lightweight inline fallback) for daemon PIDs & .ips count."""
