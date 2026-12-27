@@ -427,6 +427,18 @@ class StreamCollector:
                         continue
                     if in_tick and cur_sec is not None:
                         sections[cur_sec].append(line)
+            if not self._stop_ev.is_set():
+                try:
+                    rc = proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    rc = None
+                err_tail = ""
+                if proc.stderr is not None:
+                    try:
+                        err_tail = proc.stderr.read().strip()[-200:]
+                    except Exception:
+                        pass
+                self.error = f"collector stream ended unexpectedly (rc={rc})" + (f": {err_tail}" if err_tail else "")
         except Exception as exc:
             if not self._stop_ev.is_set():
                 self.error = str(exc)
@@ -1205,13 +1217,15 @@ class BackgroundWorkloadManager:
             raw_cmd = str(spec.get("cmd") or "")
             if not raw_cmd:
                 raise ValueError("background shell workload missing 'cmd'")
-            # Run inside its own process group so TTL alarm kills child commands (e.g. ping) too.
+            # Run inside its own process group so both TTL alarm and premature child termination
+            # (e.g. `pkill -P`) unconditionally reap the entire process group (including `ping`).
             guard_pl = (
                 f"my $pid = fork(); die $! unless defined $pid; "
                 f"if ($pid == 0) {{ setpgrp(0, 0); exec('/bin/sh', '-c', $ARGV[0]); exit 127; }} "
-                f"$SIG{{ALRM}} = sub {{ kill('TERM', -$pid); select(undef,undef,undef,0.3); kill('KILL', -$pid); exit 0; }}; "
-                f"$SIG{{TERM}} = sub {{ kill('TERM', -$pid); select(undef,undef,undef,0.3); kill('KILL', -$pid); exit 0; }}; "
-                f"alarm({ttl_s}); waitpid($pid, 0);"
+                f"my $reap = sub {{ kill('TERM', -$pid); select(undef,undef,undef,0.2); kill('KILL', -$pid); }}; "
+                f"$SIG{{ALRM}} = sub {{ $reap->(); exit 0; }}; "
+                f"$SIG{{TERM}} = sub {{ $reap->(); exit 0; }}; "
+                f"alarm({ttl_s}); waitpid($pid, 0); $reap->();"
             )
             return (
                 f"nohup /usr/bin/perl -e {shlex.quote(guard_pl)} {shlex.quote(raw_cmd)} "
@@ -1247,8 +1261,8 @@ class BackgroundWorkloadManager:
         io_pref = shlex.quote(self.io_prefix)
         cleanup_cmd = (
             f"if [ -f {pf} ]; then "
-            f"while IFS= read -r _p; do [ -n \"$_p\" ] && {{ pkill -TERM -P \"$_p\" 2>/dev/null || true; kill -TERM \"$_p\" 2>/dev/null || true; }}; done < {pf}; "
-            f"sleep 0.3; "
+            f"while IFS= read -r _p; do [ -n \"$_p\" ] && {{ kill -TERM \"$_p\" 2>/dev/null || true; pkill -TERM -P \"$_p\" 2>/dev/null || true; }}; done < {pf}; "
+            f"sleep 0.4; "
             f"while IFS= read -r _p; do [ -n \"$_p\" ] && {{ pkill -KILL -P \"$_p\" 2>/dev/null || true; kill -KILL \"$_p\" 2>/dev/null || true; }}; done < {pf}; "
             f"fi; rm -f {pf}; /bin/sh -c 'rm -f \"$1\"_*.bin' _ {io_pref}"
         )
@@ -1537,7 +1551,8 @@ def _exec_interactive_loop(
                                 fm = pad.frontmost(include_window=False)
                             except TypeError:
                                 fm = pad.frontmost()
-                            poll_ok = True
+                            if fm.get("app") or fm.get("bundle_id"):
+                                poll_ok = True
                             if _frontmost_matches(fm, target_app, target_bid):
                                 sw_ms = round((time.monotonic() - sw_t0) * 1000.0, 1)
                                 break
@@ -2497,7 +2512,11 @@ def _apply_variant_cmd(
             use_lease=use_lease,
         ) as pad:
             resp = str(pad.serial_exec(scmd, None, timeout=6.0) or "")
-            if not resp.strip() or re.search(r"(?:REFUSED|ERR:|unknown\s+(?:subcommand|command)|usage:|invalid)", resp, re.I):
+            if not resp.strip() or re.search(
+                r"(?:REFUSED|ERR:|unknown\s+(?:subcommand|command)|usage:|invalid|\bset\s+failed\b|\bfailed:|\]\s*busy\b|\bbusy\s*$)",
+                resp,
+                re.I,
+            ):
                 raise RuntimeError(f"ABBA serial variant command failed/unacknowledged ({scmd}): {resp.strip()[:200]}")
     else:
         rcmd = cmd_spec[len("ssh:"):].strip() if cmd_spec.startswith("ssh:") else cmd_spec.strip()

@@ -1636,6 +1636,111 @@ class DailyWorkloadTests(unittest.TestCase):
         pf_txt = (SCRIPTS_DIR / "preflight_audit.py").read_text(encoding="utf-8")
         self.assertIn("scripts/daily_workload_assets.py", pf_txt)
 
+    def test_cold_diff_rev3_real_process_reap_eof_lsappinfo_and_serial_errors(self) -> None:
+        import os
+        import subprocess
+        import threading
+        import time
+        import daily_workload as dw_mod
+        from unittest import mock
+
+        # 1. O8 real Red->Green: spawn a real nested shell child (`sleep 60`) via BackgroundWorkloadManager,
+        #    call stop_all(), and assert ZERO orphaned child processes remain!
+        with tempfile.TemporaryDirectory() as td:
+            child_pid_file = Path(td) / "nested_child.pid"
+            ctx = dw_mod.HarnessContext(
+                out_dir=Path(td), target="localhost", is_ipv6=False,
+                pad=None, with_serial=False, sample_on_spike=False, log_on_spike=False,
+            )
+            def _local_sh(cmd: str, timeout: float = 10.0):
+                p = subprocess.run(["/bin/sh", "-c", cmd], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout)
+                return p.returncode, p.stdout, p.stderr
+            ctx.ssh = _local_sh  # type: ignore[method-assign]
+            mgr = dw_mod.BackgroundWorkloadManager(ctx, scope="reap_test", default_ttl_s=60)
+            mgr.start([{"type": "shell", "cmd": f"sleep 60 & echo $! > {child_pid_file}; wait"}])
+            # Wait briefly for nested sleep child to write its PID
+            for _ in range(30):
+                if child_pid_file.is_file() and child_pid_file.read_text().strip():
+                    break
+                time.sleep(0.05)
+            self.assertTrue(child_pid_file.is_file(), "nested child pid file written")
+            nested_pid = int(child_pid_file.read_text().strip())
+            self.assertTrue(mgr.stop_all())
+            time.sleep(0.15)
+            alive = True
+            try:
+                os.kill(nested_pid, 0)
+            except ProcessLookupError:
+                alive = False
+            except PermissionError:
+                alive = True
+            self.assertFalse(alive, f"nested child pid {nested_pid} survived stop_all()!")
+
+            # 2. O2 real Red->Green: StreamCollector premature EOF (rc=255) sets collector.error!
+            fake_ssh = Path(td) / "fake_ssh.sh"
+            fake_ssh.write_text(
+                "#!/bin/sh\n"
+                "cat >/dev/null\n"
+                "echo '@@TICK_BEGIN'\n"
+                "echo '@@TICK_END'\n"
+                "echo 'Connection closed by remote host' >&2\n"
+                "exit 255\n",
+                encoding="utf-8",
+            )
+            fake_ssh.chmod(0o755)
+            sc = dw_mod.StreamCollector(
+                "macos@fe80::1%en0", True, interval_s=1, top_n=5,
+                ticks_path=Path(td) / "ticks.jsonl", lightweight=True,
+            )
+            with mock.patch.object(dw_mod, "ssh_cmd_prefix", return_value=[str(fake_ssh), "ignored"]):
+                sc._run()
+            self.assertIsNotNone(sc.error)
+            self.assertIn("255", str(sc.error))
+
+            # 3. O7 real Red->Green: measure_app_switch returns lsappinfo_empty AND fallback frontmost() returns None -> 0 ui_hangs!
+            class _EmptyLsappinfoPad:
+                def measure_app_switch(self, app, bundle_id=None, timeout_s=6.0):
+                    return {"ok": False, "timed_out": False, "error": "lsappinfo_empty", "switch_ms": None}
+                def open_target(self, app, as_app=True): pass
+                def frontmost(self, include_window=False):
+                    return {"app": None, "bundle_id": None, "pid": None, "window": None}
+
+            ep = _EmptyLsappinfoPad()
+            ctx_ep = dw_mod.HarnessContext(
+                out_dir=Path(td), target="macos@fe80::1%en0", is_ipv6=True,
+                pad=ep, with_serial=False, sample_on_spike=False, log_on_spike=False,  # type: ignore[arg-type]
+            )
+            orig_mono = time.monotonic
+            calls = [0]
+            def _fast_mono():
+                calls[0] += 1
+                return orig_mono() + (0.0 if calls[0] <= 2 else 10.0)
+            with mock.patch.object(dw_mod.time, "monotonic", side_effect=_fast_mono), \
+                 mock.patch.object(dw_mod.time, "sleep"):
+                res_ep = dw_mod._exec_interactive_loop(
+                    ctx_ep, ep,  # type: ignore[arg-type]
+                    {"iterations": 1, "hang_check": False, "switch_apps": ["Safari"]},
+                    threading.Event(),
+                )
+            self.assertEqual(res_ep["ui_hangs"], 0)
+
+        # 4. O5 real Red->Green: firmware `[freq] set failed:` and `[s7] busy` rejected, while `busy=12% fail=0` accepted!
+        for bad_resp in ("[freq] set failed: SCMI unavailable", "[s7] busy"):
+            class _BadPad:
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+                def serial_exec(self, _c, _e, timeout=6.0): return bad_resp
+            with mock.patch.object(dw_mod, "PadUI", return_value=_BadPad()):
+                with self.assertRaises(RuntimeError, msg=f"Should reject {bad_resp!r}"):
+                    dw_mod._apply_variant_cmd("serial:s6 freq set 0 1000", with_serial=True, host_override=None, use_lease=False)
+
+        class _OkPad:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def serial_exec(self, _c, _e, timeout=6.0): return "[s6] ok busy=12% fail=0"
+        with mock.patch.object(dw_mod, "PadUI", return_value=_OkPad()):
+            dw_mod._apply_variant_cmd("serial:s6 freq burst on", with_serial=True, host_override=None, use_lease=False)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

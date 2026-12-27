@@ -1967,6 +1967,7 @@ class PadUI:
             "my $dl = $t0 + $dl_s;\n"
             "while (time() < $dl) {\n"
             "  my $front = `/usr/bin/lsappinfo front 2>/dev/null`; chomp($front);\n"
+            "  $front = '' if $front =~ /\\bNULL\\b/i;\n"
             "  $saw_front = 1 if $front ne '';\n"
             "  my $info = $front ne '' ? `/usr/bin/lsappinfo info \"$front\" 2>/dev/null` : '';\n"
             "  $got_bid = ($info =~ /(?:\"CFBundleIdentifier\"|bundleID)\\s*=\\s*\"([^\"]*)\"/) ? $1 : '';\n"
