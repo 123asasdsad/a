@@ -4,6 +4,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 
 #include "../board/opd2515/package/Opd2515UfsQueue.h"
 
@@ -370,18 +371,85 @@ void testWriteBoosterQueries() {
     }
 }
 
-// Linux sends READ, WRITE and SYNCHRONIZE CACHE(10) again after a host reset (SBC-4: opcodes 0x28, 0x2a, 0x35); other commands are the caller's matter.
+// What is sent again (SBC-4 opcodes: READ 0x28, WRITE 0x2a, SYNCHRONIZE CACHE 0x35; other commands are the caller's matter). A read after any
+// answer, and once without one. A write or SYNCHRONIZE CACHE only when the device does not have it: BUSY or TASK SET FULL (not taken), UNIT
+// ATTENTION (not run: SAM-5, unit attention condition), or taken away by a reset that the device reported as its own.
 void testSentAgain() {
     for (uint32_t turn = 0; turn < 4u; ++turn) {
-        assert(opd_ufs_send_again(true, false, 0x28u, true, turn));
-        assert(opd_ufs_send_again(false, true, 0x2au, true, turn));
-        assert(opd_ufs_send_again(false, false, 0x35u, true, turn));
-        assert(!opd_ufs_send_again(false, false, 0x1bu, true, turn));           // START STOP UNIT
-        assert(!opd_ufs_send_again(false, false, 0u, true, turn));              // NOP, query
-        assert(opd_ufs_send_again(true, false, 0x28u, false, turn) == (turn == 0u));
-        assert(!opd_ufs_send_again(false, true, 0x2au, false, turn));           // a write without an answer may still arrive later
-        assert(!opd_ufs_send_again(false, false, 0x35u, false, turn));
+        for (int how : { OPD_UFS_BUSY, OPD_UFS_GONE }) {
+            assert(opd_ufs_send_again(true, false, 0x28u, how, turn));
+            assert(opd_ufs_send_again(false, true, 0x2au, how, turn));
+            assert(opd_ufs_send_again(false, false, 0x35u, how, turn));
+            assert(!opd_ufs_send_again(false, false, 0x1bu, how, turn));       // START STOP UNIT
+            assert(!opd_ufs_send_again(false, false, 0u, how, turn));          // NOP, query
+        }
+        assert(opd_ufs_send_again(true, false, 0x28u, OPD_UFS_ERROR, turn));
+        assert(!opd_ufs_send_again(false, true, 0x2au, OPD_UFS_ERROR, turn));      // it may have reached the flash in part
+        assert(!opd_ufs_send_again(false, false, 0x35u, OPD_UFS_ERROR, turn));
+        assert(opd_ufs_send_again(true, false, 0x28u, OPD_UFS_NO_ANSWER, turn) == (turn == 0u));
+        assert(!opd_ufs_send_again(false, true, 0x2au, OPD_UFS_NO_ANSWER, turn));  // a write without an answer may still arrive later
+        assert(!opd_ufs_send_again(false, false, 0x35u, OPD_UFS_NO_ANSWER, turn));
     }
+}
+
+// A Response UPIU (JESD220 10.7.2: transaction 0x21, status at byte 7, sense data length at byte 32, sense data from byte 34) with the given
+// sense data, laid out as SPC-4 4.5.2 (descriptor) and 4.5.3 (fixed) give it.
+struct Answer {
+    uint8_t r[64] = {};
+    Answer(uint8_t status, const uint8_t *sense, uint8_t len) {
+        r[0] = 0x21;
+        r[7] = status;
+        r[33] = len;
+        memcpy(r + 34, sense, len);
+    }
+};
+
+// What an answer says about the device: whether it ran the command, and whether writes it had reported as done may be gone from its cache.
+void testSenseAndCache() {
+    const uint8_t reset[18] = { 0x70, 0, 0x06, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0x29, 0x00 };          // UNIT ATTENTION, POWER ON, RESET, OR BUS DEVICE RESET OCCURRED
+    const uint8_t reset_desc[8] = { 0x72, 0x06, 0x29, 0x00 };
+    const uint8_t medium[18] = { 0x70, 0, 0x03, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0x11, 0x00 };         // MEDIUM ERROR, UNRECOVERED READ ERROR
+    const uint8_t deferred[18] = { 0x71, 0, 0x03, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0x0c, 0x00 };       // deferred: WRITE ERROR of an earlier write
+    const uint8_t deferred_desc[8] = { 0x73, 0x03, 0x0c, 0x00 };
+    const uint8_t mode[18] = { 0xf0, 0, 0x06, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0x2a, 0x01 };           // valid bit set: MODE PARAMETERS CHANGED
+    const uint8_t internal[8] = { 0x72, 0x06, 0x29, 0x04 };                                         // DEVICE INTERNAL RESET
+    const uint8_t power[18] = { 0x70, 0, 0x06, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0x5e, 0x41 };          // POWER STATE CHANGE TO ACTIVE
+
+    Answer a(0x02, reset, 18);
+    OpdUfsSense s = opd_ufs_sense(a.r);
+    assert(s.known && s.key == 0x06u && s.asc == 0x29u && s.ascq == 0u && !s.deferred);
+    assert(opd_ufs_unit_attention(a.r) && opd_ufs_loses_cache(a.r));
+    Answer b(0x02, reset_desc, 8);
+    s = opd_ufs_sense(b.r);
+    assert(s.known && s.key == 0x06u && s.asc == 0x29u && opd_ufs_unit_attention(b.r) && opd_ufs_loses_cache(b.r));
+    Answer c(0x02, mode, 18);
+    s = opd_ufs_sense(c.r);
+    assert(s.known && s.asc == 0x2au && s.ascq == 1u && opd_ufs_unit_attention(c.r) && !opd_ufs_loses_cache(c.r));   // a change, not a loss
+    Answer c2(0x02, power, 18);
+    assert(opd_ufs_unit_attention(c2.r) && !opd_ufs_loses_cache(c2.r));
+    Answer c3(0x02, internal, 8);                                                // a reset with any qualifier
+    assert(opd_ufs_unit_attention(c3.r) && opd_ufs_loses_cache(c3.r));
+
+    Answer d(0x02, medium, 18);
+    s = opd_ufs_sense(d.r);
+    assert(s.known && s.key == 0x03u && s.asc == 0x11u && !opd_ufs_unit_attention(d.r) && !opd_ufs_loses_cache(d.r));
+    Answer e(0x02, deferred, 18);
+    s = opd_ufs_sense(e.r);
+    assert(s.known && s.deferred && !opd_ufs_unit_attention(e.r) && opd_ufs_loses_cache(e.r));
+    Answer f(0x02, deferred_desc, 8);
+    assert(opd_ufs_sense(f.r).deferred && opd_ufs_loses_cache(f.r));
+
+    Answer g(0x02, reset, 0);                                                    // CHECK CONDITION without sense data: nobody knows
+    assert(!opd_ufs_sense(g.r).known && !opd_ufs_unit_attention(g.r) && opd_ufs_loses_cache(g.r));
+    Answer h(0x02, reset, 8);                                                    // fixed format cut short before the ASC
+    assert(!opd_ufs_sense(h.r).known && opd_ufs_loses_cache(h.r));
+    for (uint8_t status : { 0x00, 0x08, 0x28 }) {                                // GOOD, BUSY, TASK SET FULL: no sense data counts
+        Answer i(status, reset, 18);
+        assert(!opd_ufs_sense(i.r).known && !opd_ufs_unit_attention(i.r) && !opd_ufs_loses_cache(i.r));
+    }
+    Answer j(0x02, reset, 18);
+    j.r[0] = 0x20;                                                               // a NOP IN is not a Response UPIU
+    assert(!opd_ufs_unit_attention(j.r) && !opd_ufs_loses_cache(j.r));
 }
 
 } // namespace
@@ -392,8 +460,9 @@ int main() {
     testMultiSlotQueueAndOutOfOrderReap();
     testQd1FallbackAndDescriptors();
     testSentAgain();
+    testSenseAndCache();
     testWriteBoosterQueries();
     testScatterListFromPages();
-    std::printf("PASS: ufs_queue_host_test (7/7 suites: scatter list from pages, write booster queries, what is sent again, per-slot whitelist, p17 ESP window/GPT0700/FAT32/lease boundaries, 32-slot OOO reap/timeout, QD=1 fallback + ASan/UBSan)\n");
+    std::printf("PASS: ufs_queue_host_test (8/8 suites: scatter list from pages, write booster queries, what is sent again, sense data and the device cache, per-slot whitelist, p17 ESP window/GPT0700/FAT32/lease boundaries, 32-slot OOO reap/timeout, QD=1 fallback + ASan/UBSan)\n");
     return 0;
 }

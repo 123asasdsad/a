@@ -185,7 +185,13 @@ static uint32_t sim_rd32(vm_offset_t a); static void sim_wr32(vm_offset_t a, uin
 static pthread_mutex_t c_lock = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t c_cond = PTHREAD_COND_INITIALIZER;
 static uint32_t c_reg[0x3000 / 4], c_attr[0x10000], c_boot_attr[0x10000], c_pending;
 static uint8_t (*c_disk)[4096], c_head[8][4096]; static bool c_ready, c_cached, c_wb[3];
+// The flash keeps what was written with force unit access and what a SYNCHRONIZE CACHE took out of the cache; c_disk is what the device reads,
+// the cache on top of the flash. c_lose: a reset of the device drops its cache. c_no_attention: stopping the controller does not reset the device.
+static uint8_t (*c_flash)[4096], c_dirty[DISK_BLOCKS]; static bool c_lose, c_no_attention; static unsigned c_drops, c_cmds, c_ocs_writes;   // caches dropped, SCSI commands, controller errors to a WRITE or SYNC
 static unsigned c_init, c_ua[8];                        // reads of fDeviceInit until it is done; UNIT ATTENTION still to be reported, per unit
+static unsigned f_reset_at; static bool f_slow_ua, c_gave_ua; static uint32_t c_slow; static uint64_t c_slow_at;     // the device resets itself at that command; the answer of its UNIT ATTENTION comes two seconds late
+static uint64_t f_slow_lba; static bool c_gave_slow, f_hold_sync;   // the answer to a write of that block comes two seconds late, after the write was carried out; take no SYNC for now
+static bool f_slow_sync, f_mute_ua, f_ocs_ua;   // the next SYNC is answered two seconds late; the UNIT ATTENTION of LUN 0 gets no answer, or comes with a controller error
 struct req { uint64_t utrd, ucd, at; uint32_t dw6, dw7, entries; uint8_t u[32]; struct { uint64_t pa; uint32_t bytes; } e[64]; };
 static struct req c_kept[32]; static uint32_t c_held;   // never answered, but the controller still has them: carried out six seconds later, unless it is stopped or told to forget
 static bool f_hold;                                     // answer nothing for now but the requests of a reset (slot 16)
@@ -208,8 +214,10 @@ static bool c_may_write(uint64_t block, const uint8_t *b) {
     const uint64_t s = c_sum(b); for (uint32_t i = 0; i < c_asked[block].n; ++i) if (c_asked[block].want[i] == s) return true;
     return false;
 }
+static uint64_t c_acked[DISK_BLOCKS]; static uint32_t c_acked_gen[DISK_BLOCKS];   // the last write of a block that was reported as done
+static int g_fua;                                       // every write with force unit access
 static int asked(uint64_t lba, uint32_t n, const void *p, const uint64_t *pages, int fua) {     // around the driver's own function
-    uint64_t *s = malloc(n * 8u); for (uint32_t i = 0; i < n; ++i) s[i] = c_sum(pages ? (const uint8_t *)phystokv(pages[i]) : (const uint8_t *)p + i * 4096u);
+    fua |= g_fua; const unsigned drops = c_drops; uint64_t *s = malloc(n * 8u); for (uint32_t i = 0; i < n; ++i) s[i] = c_sum(pages ? (const uint8_t *)phystokv(pages[i]) : (const uint8_t *)p + i * 4096u);
     pthread_mutex_lock(&c_lock); for (uint32_t i = 0; i < n && lba + i - WIN_FIRST < DISK_BLOCKS; ++i) {
         uint64_t *w = c_asked[lba + i - WIN_FIRST].want; uint32_t *m = &c_asked[lba + i - WIN_FIRST].n; if (*m == 8u) memmove(w, w + 1, 7u * 8u), --*m;
         w[(*m)++] = s[i];
@@ -221,17 +229,37 @@ static int asked(uint64_t lba, uint32_t n, const void *p, const uint64_t *pages,
     const int rc = sm8845_ufs_write_blocks(lba, n, p, fua);
 #endif
     pthread_mutex_lock(&c_lock); for (uint32_t i = 0; rc == 0 && i < n; ++i) {
-        CHECK(c_sum(c_disk[lba + i - WIN_FIRST]) == s[i], "block %u was reported as written and is not", (unsigned)(lba + i - WIN_FIRST)); c_asked[lba + i - WIN_FIRST].n = 0;
+        const uint64_t b = lba + i - WIN_FIRST;
+        CHECK(c_drops != drops || c_sum(c_disk[b]) == s[i], "block %u was reported as written and is not", (unsigned)b); c_asked[b].n = 0; c_acked[b] = s[i]; ++c_acked_gen[b];
     }
     pthread_mutex_unlock(&c_lock); free(s); return rc;
 }
 #define sm8845_ufs_write_blocks(lba, n, p, fua) asked(lba, n, p, NULL, fua)
 #define sm8845_ufs_write_pages(lba, n, pages, fua) asked(lba, n, NULL, pages, fua)
+// A SYNCHRONIZE CACHE that reports success: every write that was reported as done before it began is on the flash, unless the block was written again since.
+static int synced(void) {      // SYNCs that are on their way at once are each checked
+    uint64_t *sum = malloc(sizeof c_acked); uint32_t *gen = malloc(sizeof c_acked_gen);
+    pthread_mutex_lock(&c_lock); memcpy(sum, c_acked, sizeof c_acked); memcpy(gen, c_acked_gen, sizeof c_acked_gen); pthread_mutex_unlock(&c_lock);
+    const int rc = sm8845_ufs_sync();
+    pthread_mutex_lock(&c_lock);
+    for (uint32_t b = 0; rc == 0 && b < DISK_BLOCKS; ++b) {      // or a newer write of it is on its way, and the device took it before the SYNC
+        if (!sum[b] || gen[b] != c_acked_gen[b]) continue;
+        const uint64_t s = c_sum(c_flash[b]); bool newer = false; for (uint32_t i = 0; i < c_asked[b].n; ++i) newer |= c_asked[b].want[i] == s;
+        CHECK(s == sum[b] || newer, "block %u was reported as written before a SYNCHRONIZE CACHE that reported success, and is not on the flash", (unsigned)b);
+    }
+    pthread_mutex_unlock(&c_lock); free(sum); free(gen); return rc;
+}
+#define sm8845_ufs_sync() synced()
 
 static void c_attention(void) { c_ua[0] = 2u; for (unsigned i = 1; i < 8u; ++i) c_ua[i] = 1u; }
+static void c_reset_device(void) {      // c_lock held: it reports the reset to the next command of each unit; with c_lose its cache is gone
+    c_attention(); if (!c_lose) return;
+    for (uint32_t b = 0; b < DISK_BLOCKS; ++b) if (c_dirty[b]) { memcpy(c_disk[b], c_flash[b], 4096); c_dirty[b] = 0; }
+    ++c_drops; c_cached = false;
+}
 static void c_stop(void) {      // the controller off: every register and link attribute back to nothing, every request forgotten
     const uint32_t cap = R(REG_CAP), ver = R(REG_VER); memset(c_reg, 0, sizeof c_reg); memset(c_attr, 0, sizeof c_attr); R(REG_CAP) = cap; R(REG_VER) = ver;
-    ++c_resets; c_pending = c_held = 0; c_ready = false; memset(c_wb, 0, sizeof c_wb); c_attention();
+    ++c_resets; c_pending = c_held = c_slow = 0; c_ready = false; memset(c_wb, 0, sizeof c_wb); if (!c_no_attention) c_reset_device();
 }
 static void c_fetch(uint32_t slot, struct req *q); static unsigned c_multi_io(uint32_t mask); static void c_keep(uint32_t slot, const struct req *q) { c_kept[slot] = *q; c_kept[slot].at = mach_absolute_time() + 6000000000ull; c_held |= 1u << slot; }
 static uint32_t sim_rd32(vm_offset_t a) {
@@ -268,7 +296,7 @@ static void sim_wr32(vm_offset_t a, uint32_t v) {
     case REG_UTRLRSR:           // from 1 to 0: the doorbell is cleared (JESD223), which says nothing about what the controller has fetched already
         if (!(v & 1u) && (R(REG_UTRLRSR) & 1u)) { for (uint32_t s = 0; s < 32u; ++s) if ((c_pending >> s) & 1u) { struct req q; c_fetch(s, &q); c_keep(s, &q); } c_pending = 0; R(REG_UTRLDBR) = 0; }
         R(REG_UTRLRSR) = v & 1u; if (v & 1u) R(REG_HCS) |= HCS_UTRLRDY; else R(REG_HCS) &= ~HCS_UTRLRDY; break;
-    case REG_UTRLCLR: if (!f_noclear) { R(REG_UTRLDBR) &= v; c_pending &= v; c_held &= v; } break;
+    case REG_UTRLCLR: if (!f_noclear) { R(REG_UTRLDBR) &= v; c_pending &= v; c_held &= v; c_slow &= v; } break;
     case REG_UTRLDBR:
         CHECK((R(REG_UTRLDBR) & v) == 0u, "slot %#x sent while it is busy", v);
         CHECK((R(REG_HCE) & 1u) && (R(REG_UTRLRSR) & 1u) && (R(REG_HCS) & HCS_DP), "request to a stopped controller"); CHECK((c_held & v) == 0u, "slot %#x sent again while the controller has its last request", v);
@@ -301,17 +329,19 @@ static void c_data(const struct req *q, bool half) {    // READ(16) or WRITE(16)
     for (uint32_t off = 0; left; left -= MIN(left, 4096u), ++off) {
         if (!room) { CHECK(entry < q->entries, "scatter list too short"); at = q->e[entry].pa; room = q->e[entry++].bytes; }
         uint8_t b[4096] = { 0 }, *d = block_at(lba + off); const uint32_t n = MIN(left, 4096u);
-        if (write) { CHECK(lba + off - WIN_FIRST < DISK_BLOCKS, "write outside the window"); dma_out_as(at, b, n, !c_half && !c_half_data); CHECK(c_may_write(lba + off - WIN_FIRST, b), "block %u: nobody asked for this, or something newer was reported as done", (unsigned)(lba + off - WIN_FIRST)); memcpy(d, b, n); c_cached = true; }
+        if (write) { CHECK(lba + off - WIN_FIRST < DISK_BLOCKS, "write outside the window"); dma_out_as(at, b, n, !c_half && !c_half_data); CHECK(c_may_write(lba + off - WIN_FIRST, b), "block %u: nobody asked for this, or something newer was reported as done", (unsigned)(lba + off - WIN_FIRST)); memcpy(d, b, n); c_cached = true; if (q->u[17] & 8u) { memcpy(c_flash[lba + off - WIN_FIRST], d, 4096); c_dirty[lba + off - WIN_FIRST] = 0; } else c_dirty[lba + off - WIN_FIRST] = 1; }
         else { if (d) memcpy(b, d, n); dma_in(at, b, n); }
         at += n; room -= n;
     }
 }
+// CHECK CONDITION with fixed-format sense data (SPC-4 4.5.3), after its length at byte 32 of the Response UPIU (JESD220 10.7.2)
+static void c_sense(uint8_t *r, uint8_t key, uint8_t asc) { r[7] = 0x02; r[11] = 20; r[33] = 18; r[34] = 0x70; r[36] = key; r[41] = 10; r[46] = asc; }
 // One request, c_lock held. false: never answered.
 static bool c_serve(uint32_t slot) {
     struct req q; c_fetch(slot, &q); const uint8_t *u = q.u; uint8_t r[64] = { 0 }; r[3] = u[3];
     uint32_t ocs = 0u; const uint8_t op = u[0] == 0x01u ? u[16] : 0u; const bool io = op == 0x88u || op == 0x8au;
     bool hit = f_op == 0 || f_op == op; const bool chance = f_rate != 0u && u[0] == 0x01u && rnd(&c_seed) % 1000u < f_rate;
-    if (u[0] == 0x01u) { ++c_count[op]; if (op == 0x8au && (u[17] & 8u)) ++c_fua; }
+    if (u[0] == 0x01u) { ++c_count[op]; if (op == 0x8au && (u[17] & 8u)) ++c_fua; if (++c_cmds == f_reset_at) c_reset_device(); }
     if (f_each && hit) hit = io && c_lba(&q) - WIN_FIRST < 512u && !(c_each >> (c_lba(&q) - WIN_FIRST) / 16u & 1u);
     if (f_mute > 0 && hit && u[0] == 0x01u && !(f_mute_after > 0 && f_mute_after--)) { --f_mute; if (f_each) c_each |= 1u << (c_lba(&q) - WIN_FIRST) / 16u; c_keep(slot, &q); return false; }
     if (u[0] == 0x00u) r[0] = 0x20;
@@ -323,13 +353,17 @@ static bool c_serve(uint32_t slot) {
         for (int i = 0; i < 4; ++i) r[20 + i] = (uint8_t)(v >> (24 - 8 * i));
     } else {
         r[0] = 0x21; CHECK(u[0] == 0x01u, "UPIU %#x", u[0]); CHECK(c_ready, "command before the device was initialised");
-        if (u[2] < 8u && op != 0x12u && c_ua[u[2]]) { --c_ua[u[2]]; r[7] = 0x02; }                      // CHECK CONDITION, UNIT ATTENTION: there was a reset
+        if (u[2] == 0u && op != 0x12u && c_ua[0] && f_mute_ua) { f_mute_ua = false; --c_ua[0]; return false; }     // the report is taken, its answer never comes
+        if (u[2] < 8u && op != 0x12u && c_ua[u[2]]) {   // UNIT ATTENTION: POWER ON, RESET, OR BUS DEVICE RESET OCCURRED
+            --c_ua[u[2]]; c_sense(r, 0x06, 0x29); c_gave_ua = true; if (u[2] == 0u && f_ocs_ua) { f_ocs_ua = false; ocs = 0x07u; }
+        }
         else if ((f_busy > 0 && hit && f_busy--) || (hit && mach_absolute_time() < f_busy_until) || (chance && rnd(&c_seed) % 2u)) r[7] = rnd(&c_seed) % 2u ? 0x08 : 0x28;   // BUSY, TASK SET FULL
-        else if (io && f_bad_lba - c_lba(&q) < cdb32(u + 26)) r[7] = 0x02;                             // CHECK CONDITION, MEDIUM ERROR
+        else if (io && f_bad_lba - c_lba(&q) < cdb32(u + 26)) c_sense(r, 0x03, op == 0x8au ? 0x0c : 0x11);   // MEDIUM ERROR: WRITE ERROR, UNRECOVERED READ ERROR
+        else if (op == 0x8au && f_slow_lba && c_lba(&q) == f_slow_lba) { f_slow_lba = 0; c_gave_slow = true; c_data(&q, false); }
         else {
-            if ((f_ocs > 0 && hit && f_ocs--) || chance) ocs = 0x07u;                                  // the controller gave up half way
+            if ((f_ocs > 0 && hit && f_ocs--) || chance) { ocs = 0x07u; c_ocs_writes += op == 0x8au || op == 0x35u; }   // the controller gave up half way
             if (io) c_data(&q, ocs != 0u);
-            else if (op == 0x35u) { if (!ocs) { c_cached = false; ++c_syncs; } }
+            else if (op == 0x35u) { if (!ocs) { c_gave_slow |= f_slow_sync; f_slow_sync = false; c_cached = false; ++c_syncs; for (uint32_t b = 0; b < DISK_BLOCKS; ++b) if (c_dirty[b]) { memcpy(c_flash[b], c_disk[b], 4096); c_dirty[b] = 0; } } }
             else if (op == 0x9eu) { uint8_t b[32] = { 0 }; const uint64_t last = (48ull << 30) / 4096u - 1u; for (int i = 0; i < 8; ++i) b[i] = (uint8_t)(last >> (56 - 8 * i)); b[10] = 0x10; dma_in(q.e[0].pa, b, 32); }
         }
     }
@@ -338,11 +372,14 @@ static bool c_serve(uint32_t slot) {
 }
 static uint32_t c_may(void) {   // which of the waiting requests may be answered now
     if (f_hold) return c_pending & 0x10000u;
+    uint32_t sync = 0; for (uint32_t s = 0; f_hold_sync && s < 32u; ++s) if ((c_pending >> s) & 1u) { struct req q; c_fetch(s, &q); if (q.u[0] == 0x01u && q.u[16] == 0x35u) sync |= 1u << s; }
+    if ((c_pending & ~sync) == 0u) return 0;
     if ((unsigned)__builtin_popcount(c_pending) < f_gather) return 0; else f_gather = 0;
-    uint32_t may = c_pending; for (uint32_t s = 0; f_hold_lba && s < 32u; ++s) if ((may >> s) & 1u) { struct req q; c_fetch(s, &q); if (q.u[0] == 0x01u && (q.u[16] == 0x88u || q.u[16] == 0x8au) && c_lba(&q) >= f_hold_lba) may &= ~(1u << s); }
+    uint32_t may = c_pending & ~sync; for (uint32_t s = 0; f_hold_lba && s < 32u; ++s) if ((may >> s) & 1u) { struct req q; c_fetch(s, &q); if (q.u[0] == 0x01u && (q.u[16] == 0x88u || q.u[16] == 0x8au) && c_lba(&q) >= f_hold_lba) may &= ~(1u << s); }
     return may;
 }
 static void c_late(void) {
+    if (c_slow && mach_absolute_time() > c_slow_at) { R(REG_UTRLDBR) &= ~c_slow; c_slow = 0; R(REG_IS) |= IS_UTRCS; }
     for (uint32_t s = 0; s < 32u; ++s) if (((c_held >> s) & 1u) && mach_absolute_time() > c_kept[s].at) {
         const struct req *q = &c_kept[s]; c_held &= ~(1u << s); ++c_lates; if (q->u[0] == 0x01u && (q->u[16] == 0x88u || q->u[16] == 0x8au)) c_data(q, false);
     }
@@ -353,7 +390,7 @@ static void *c_run(void *arg) {
         uint32_t may; c_late();
         while ((may = c_may()) == 0u) {
             struct timespec until; clock_gettime(CLOCK_REALTIME, &until); until.tv_nsec += 2000000; if (until.tv_nsec >= 1000000000) { until.tv_nsec -= 1000000000; ++until.tv_sec; }
-            if (c_held || c_pending) pthread_cond_timedwait(&c_cond, &c_lock, &until); else pthread_cond_wait(&c_cond, &c_lock);
+            if (c_held || c_pending || c_slow) pthread_cond_timedwait(&c_cond, &c_lock, &until); else pthread_cond_wait(&c_cond, &c_lock);
             c_late();
         }
         if (c_most < f_together && c_multi_io(may) == (unsigned)__builtin_popcount(may)) {
@@ -362,8 +399,10 @@ static void *c_run(void *arg) {
             if ((may = c_may()) == 0u) continue;
         }
         uint32_t pick = rnd(&c_seed) % 32u; while (!((may >> pick) & 1u)) pick = (pick + 1u) % 32u;       // any order
-        c_pending &= ~(1u << pick);
-        const bool answered = c_serve(pick), irq = answered && (R(REG_IE) & IS_UTRCS) != 0u;
+        c_pending &= ~(1u << pick); c_gave_ua = c_gave_slow = false;
+        bool answered = c_serve(pick);
+        if (answered && ((c_gave_ua && f_slow_ua) || c_gave_slow)) { f_slow_ua &= !c_gave_ua; c_slow |= 1u << pick; c_slow_at = mach_absolute_time() + 2000000000ull; answered = false; }
+        const bool irq = answered && (R(REG_IE) & IS_UTRCS) != 0u;
         if (answered) { R(REG_UTRLDBR) &= ~(1u << pick); R(REG_IS) |= IS_UTRCS; }
         pthread_mutex_unlock(&c_lock); if (irq) sm8845_ufs_irq_handler(NULL); if (rnd(&c_seed) % 4u == 0u) real_sleep(20000); pthread_mutex_lock(&c_lock);
     }
@@ -371,7 +410,7 @@ static void *c_run(void *arg) {
 }
 static void put64(uint8_t *p, uint64_t v) { for (int i = 0; i < 8; ++i) p[i] = (uint8_t)(v >> (8 * i)); }
 static void sim_start(void) {
-    a_cpu = aligned_alloc(4096, ARENA); a_mem = calloc(1, ARENA); a_last = calloc(1, ARENA); c_disk = calloc(DISK_BLOCKS, 4096); memset(a_cpu, 0, ARENA); (void)take(4096); t_start();
+    a_cpu = aligned_alloc(4096, ARENA); a_mem = calloc(1, ARENA); a_last = calloc(1, ARENA); c_disk = calloc(DISK_BLOCKS, 4096); c_flash = calloc(DISK_BLOCKS, 4096); memset(a_cpu, 0, ARENA); (void)take(4096); t_start();
     c_attention(); R(REG_CAP) = (c_one_slot ? 0u : 31u) | (1u << 23); R(REG_HCE) = 1u; R(REG_HCS) = HCS_UCRDY | HCS_DP | (1u << 8); R(0xc4) = 0x15u; R(0xe0) = 0x77u; R(0x284c) = 3u; c_ready = true;
     static const uint16_t set[] = { 0xd002, 0x9007, 0x155e, 0xa00b, 0x9004, 0x15a8, 0x15a7, 0x1568, 0x1583, 0x1560, 0x1580, 0x1569, 0x1584, 0x156a, 0x15b0, 0x15b1, 0x15b2, 0x15b3, 0x15b4, 0x15b5, 0xd041, 0xd042, 0xd043 };
     for (unsigned i = 0; i < sizeof set / sizeof set[0]; ++i) c_attr[set[i]] = 3u + i;
@@ -390,7 +429,7 @@ static int ask_reset(void) {
     const int was = ctl("opd_ufs_reset", true, 1);
     return was;
 }
-static bool g_scattered; static volatile bool g_stop; static int g_errors;
+static bool g_scattered; static volatile bool g_stop; static int g_errors, g_read_errors;
 static bool io(bool write, uint64_t lba, uint32_t n, uint8_t *p, uint32_t *seed) {
 #ifdef HAVE_PAGES
     if (g_scattered && n <= 512u) {                     // one piece of memory per 4 KB, in no order
@@ -414,7 +453,7 @@ static void *worker(void *arg) {
     for (int round = 0; round < 90; ++round) {
         const uint32_t n = rnd(&seed) % 3u ? 1u + rnd(&seed) % 8u : 1u + rnd(&seed) % 600u, at = rnd(&seed) % (SPAN - n); const bool write = rnd(&seed) % 2u;
         for (uint32_t i = 0; i < n; ++i) for (uint32_t w = 0; w < 1024u; ++w) ((uint32_t *)p)[i * 1024u + w] = write ? (me << 28) ^ ((uint32_t)round << 12) ^ (at + i) ^ (w << 20) : 0xdeadbeefu;
-        if (!io(write, me * SPAN + at, n, p, &seed)) { __atomic_fetch_add(&g_errors, 1, __ATOMIC_RELAXED); if (write) for (uint32_t i = 0; i < n; ++i) want[at + i] = ~0u; continue; }
+        if (!io(write, me * SPAN + at, n, p, &seed)) { __atomic_fetch_add(write ? &g_errors : &g_read_errors, 1, __ATOMIC_RELAXED); if (write) for (uint32_t i = 0; i < n; ++i) want[at + i] = ~0u; continue; }
         if (write) memset(p, 0x33, (size_t)n * 4096u);                   // the memory is the caller's again
         for (uint32_t i = 0; i < n; ++i) {
             if (write) { want[at + i] = (uint32_t)round + 1u; continue; }
@@ -445,11 +484,20 @@ static uint64_t from_now(uint32_t seconds) { return mach_absolute_time() + secon
 static uint8_t *buffer(uint8_t fill) { uint8_t *p = (uint8_t *)take(256u * 4096u); memset(p, fill, 256u * 4096u); return p; }
 
 // ---- scenarios
-static void s_plain(void) { load(false); CHECK(!g_errors, "%d", g_errors); }
-static void s_pages(void) { g_scattered = true; load(false); CHECK(!g_errors, "%d", g_errors); }
-static void s_errors(void) { f_rate = 20u; load(false); CHECK(!g_errors, "%d requests were not sent again", g_errors); }
+static void s_plain(void) { load(false); CHECK(!g_errors && !g_read_errors, "%d %d", g_errors, g_read_errors); }
+static void s_pages(void) { g_scattered = true; load(false); CHECK(!g_errors && !g_read_errors, "%d %d", g_errors, g_read_errors); }
+// BUSY, TASK SET FULL and controller errors at random: a read is sent again, and a write only when the device did not take it. A write the
+// controller gave up on half way may have changed the flash already, so it fails; failed writes and their SYNCs are left out of the data check.
+static void errors_check(void) {        // controller errors only: without a reset, writes are never refused for a cache that may be lost
+    CHECK(!g_read_errors, "%d reads were not sent again", g_read_errors);
+    pthread_mutex_lock(&c_lock); const unsigned resets = c_resets; pthread_mutex_unlock(&c_lock);
+    if (resets) return;     // a request that took too long on a loaded machine cost a reset, after which writing may stop (patch 0071)
+    CHECK(ctl("opd_ufs_cache_lost", false, 0) != 1, "writes refused for a lost cache without a reset of the device");
+    CHECK((unsigned)g_errors <= c_ocs_writes, "%d writes or SYNCs failed, %u controller errors to one", g_errors, c_ocs_writes);
+}
+static void s_errors(void) { f_rate = 20u; load(false); errors_check(); }
 static void s_errors_pages(void) { g_scattered = true; s_errors(); }
-static void s_resets(void) { load(true); CHECK(!g_errors, "%d requests lost", g_errors); CHECK(c_resets >= 3u, "%u resets", c_resets); }
+static void s_resets(void) { load(true); CHECK(!g_errors && !g_read_errors, "%d writes, %d reads lost", g_errors, g_read_errors); CHECK(c_resets >= 3u, "%u resets", c_resets); }
 static void s_resets_pages(void) { g_scattered = true; s_resets(); }
 static void s_sync(void) {      // a refused SYNCHRONIZE CACHE; RamBlock stops all writing for good when this returns an error
     uint8_t *p = buffer(1); CHECK(sm8845_ufs_write_blocks(WIN_FIRST, 4u, p, 0) == 0 && c_cached, "write");
@@ -479,7 +527,7 @@ static void s_real_errors(void) {       // what stays an error is reported as on
 static void s_waits_for_all(void) {     // a call must not return while the controller still has commands with its memory
     for (int write = 0; write < 2; ++write) {
         struct job j; f_bad_lba = WIN_FIRST + 10u; f_hold_lba = WIN_FIRST + 64u; memset(c_count, 0, sizeof c_count); job_start(&j, write, 0, 256u, 3u);
-        for (int i = 0; i < 2000 && c_count[write ? 0x8a : 0x88] < 5u; ++i) real_sleep(100000);
+        for (int i = 0; i < 2000 && c_count[write ? 0x8a : 0x88] < (write ? 1u : 5u); ++i) real_sleep(100000);     // a write that failed is not sent again
         real_sleep(20000000); CHECK(j.rc == 99, "returned with %#x still on their way", pending()); f_hold_lba = 0; pthread_join(j.t, NULL); CHECK(j.rc != 0 && !pending(), "result %d", j.rc); f_bad_lba = ~0ull;
     }
 }
@@ -529,9 +577,161 @@ static void *switcher(void *arg) {      // every switch may be changed while the
     return NULL;
 }
 static void s_switches(void) {
-    pthread_t t; f_rate = 30u; g_stop = false; pthread_create(&t, NULL, switcher, NULL); load(false); pthread_join(t, NULL); CHECK(!g_errors, "%d", g_errors);
+    pthread_t t; f_rate = 30u; g_stop = false; pthread_create(&t, NULL, switcher, NULL); load(false); pthread_join(t, NULL); errors_check();
 }
-static void s_silent_sync(void) { uint8_t *p = buffer(3); CHECK(sm8845_ufs_write_blocks(WIN_FIRST, 1u, p, 0) == 0, "write"); f_op = 0x35; f_mute = 1; CHECK(sm8845_ufs_sync() == 0 && !c_cached, "SYNCHRONIZE CACHE lost to a reset"); }
+// ---- the cache of the device: whatever a SYNCHRONIZE CACHE reports as done is on the flash (synced() looks), whatever came in between
+static bool writes_stopped(void) {      // every write and SYNC fails, reads go on
+    uint8_t *p = buffer(0x5a), *q = buffer(0);
+    return sm8845_ufs_sync() != 0 && sm8845_ufs_write_blocks(WIN_FIRST + 1000u, 4u, p, 0) != 0 && sm8845_ufs_write_blocks(WIN_FIRST + 1000u, 4u, p, 1) != 0 &&
+           sm8845_ufs_read_blocks(WIN_FIRST + 1000u, 4u, q) == 0 && ctl("opd_ufs_cache_lost", false, 0) == 1;
+}
+static void s_silent_sync(void) {       // a SYNCHRONIZE CACHE without an answer: the reset after it may have cost the cache the write before it
+    uint8_t *p = buffer(3); CHECK(sm8845_ufs_write_blocks(WIN_FIRST, 1u, p, 0) == 0, "write"); f_op = 0x35; f_mute = 1;
+    const int rc = sm8845_ufs_sync(); CHECK(c_resets == 1u, "%u resets", c_resets); f_op = 0;
+    if (g_fua) CHECK(rc == 0 && !c_cached, "SYNCHRONIZE CACHE lost to a reset");
+    else CHECK(rc != 0 && writes_stopped(), "the device reported a reset while its cache held a write, and SYNCHRONIZE CACHE said done");
+}
+static void s_lost_cache(void) {        // a write into the cache, then a read without an answer, which costs a reset of the controller
+    uint8_t *p = buffer(0x41), *q = buffer(0); CHECK(sm8845_ufs_write_blocks(WIN_FIRST, 8u, p, 0) == 0, "write");
+    f_op = 0x88; f_mute = 1; CHECK(sm8845_ufs_read_blocks(WIN_FIRST + 100u, 8u, q) == 0 && c_resets == 1u, "a read without an answer, %u resets", c_resets);
+    f_op = 0; CHECK(writes_stopped(), "writes go on after the device reported a reset while its cache held a write");
+}
+static void s_device_reset(void) {      // the device resets itself, and the next command, a read, gets the UNIT ATTENTION
+    uint8_t *p = buffer(0x43), *q = buffer(0); CHECK(sm8845_ufs_write_blocks(WIN_FIRST, 8u, p, 0) == 0, "write");
+    pthread_mutex_lock(&c_lock); c_reset_device(); pthread_mutex_unlock(&c_lock);
+    CHECK(sm8845_ufs_read_blocks(WIN_FIRST + 100u, 8u, q) == 0 && !c_resets, "a read is sent again after a UNIT ATTENTION");
+    CHECK(writes_stopped(), "writes go on after the device reported a reset while its cache held a write");
+}
+static void s_late_attention(void) {    // the read that got the UNIT ATTENTION is answered after a SYNCHRONIZE CACHE that the device took after it
+    uint8_t *p = buffer(0x44); struct job j; CHECK(sm8845_ufs_write_blocks(WIN_FIRST, 8u, p, 0) == 0, "write");
+    pthread_mutex_lock(&c_lock); f_slow_ua = true; c_reset_device(); c_ua[0] = 1u; pthread_mutex_unlock(&c_lock);
+    job_start(&j, false, 100u, 8u, 0); while (!__atomic_load_n(&c_slow, __ATOMIC_ACQUIRE)) real_sleep(100000);
+    CHECK(sm8845_ufs_sync() != 0, "SYNCHRONIZE CACHE said done before the UNIT ATTENTION of a read the device had answered first was looked at");
+    pthread_join(j.t, NULL); CHECK(j.rc == 0 && writes_stopped(), "read %d", j.rc);
+}
+static void s_piece_attention(void) {   // the device resets itself in the middle of a write of several commands
+    uint8_t *p = buffer(0x45), *q = buffer(0x46); CHECK(sm8845_ufs_write_blocks(WIN_FIRST, 8u, p, 0) == 0, "write");
+    f_reset_at = c_cmds + 3u; CHECK(sm8845_ufs_write_blocks(WIN_FIRST + 512u, 256u, q, 0) != 0, "a write met a UNIT ATTENTION while the cache held another one");
+    CHECK(writes_stopped(), "writes go on after the device reported a reset while its cache held a write");
+}
+static void s_open_reset(void) {        // after the reset the device does not report one of its own: it may still carry out the write the controller lost
+    uint8_t *p = buffer(6), *q = buffer(0); f_op = 0x8a; f_mute = 1; memset(c_count, 0, sizeof c_count);
+    CHECK(sm8845_ufs_write_blocks(WIN_FIRST, 16u, p, 0) != 0 && c_resets == 1u, "a write without an answer, %u resets", c_resets); CHECK(c_count[0x8a] == 1u, "sent %u times", c_count[0x8a]);
+    f_op = 0x88; f_mute = 1; CHECK(sm8845_ufs_read_blocks(WIN_FIRST, 16u, q) == 0 && c_resets == 2u, "a read is sent again, %u resets", c_resets);
+}
+struct sjob { volatile int rc; pthread_t t; };
+static void *sync_run(void *arg) { ((struct sjob *)arg)->rc = sm8845_ufs_sync(); return NULL; }
+static int coherent_now(void);
+static void proofs_done(void) {         // writes with force unit access until patch 0078 proves no more writes: its own writes would take the answers
+    uint8_t *p = buffer(0x4b);
+    for (uint32_t i = 0; i < 40u && coherent_now() == 1 && ctl("opd_ufs_coherent_writes", false, 0) == 0; ++i) CHECK(sm8845_ufs_write_blocks(WIN_FIRST + 4000u + i, 1u, p, 1) == 0, "write");
+    CHECK(coherent_now() != 1 || ctl("opd_ufs_coherent_writes", false, 0) == 1, "writes are still proved");
+}
+static bool sync_pending(void) {
+    bool yes = false; pthread_mutex_lock(&c_lock);
+    for (uint32_t s = 0; s < 32u; ++s) if ((c_pending >> s) & 1u) { struct req q; c_fetch(s, &q); yes |= q.u[0] == 0x01u && q.u[16] == 0x35u; }
+    pthread_mutex_unlock(&c_lock); return yes;
+}
+static void s_sync_race(void) {         // a write is on its way when a SYNC goes out, and the device takes the SYNC first: the SYNC does not cover it
+    uint8_t *q = buffer(0); struct job w; struct sjob s = { .rc = 99 }; const unsigned syncs = c_syncs;
+    f_hold_lba = WIN_FIRST + 200u; job_start(&w, true, 200u, 1u, 0x77); real_sleep(50000000);
+    pthread_create(&s.t, NULL, sync_run, &s); while (__atomic_load_n(&c_syncs, __ATOMIC_ACQUIRE) == syncs) real_sleep(1000000);
+    f_hold_lba = 0; pthread_join(w.t, NULL); pthread_join(s.t, NULL); CHECK(w.rc == 0 && s.rc == 0, "write %d, SYNC %d", w.rc, s.rc);
+    pthread_mutex_lock(&c_lock); c_reset_device(); pthread_mutex_unlock(&c_lock);
+    CHECK(sm8845_ufs_read_blocks(WIN_FIRST + 100u, 8u, q) == 0, "a read is sent again after a UNIT ATTENTION");
+    CHECK(writes_stopped(), "writes go on after the device reported a reset while its cache held a write that no SYNC covered");
+}
+static void s_sync_overtaken(void) {    // a read sent after a SYNC is taken before it and gets the UNIT ATTENTION, and is answered after the SYNC
+    uint8_t *p = buffer(0x47); struct job r; struct sjob s = { .rc = 99 }; CHECK(sm8845_ufs_write_blocks(WIN_FIRST, 8u, p, 0) == 0, "write");
+    f_hold_sync = true; pthread_create(&s.t, NULL, sync_run, &s); while (!sync_pending()) real_sleep(1000000);
+    pthread_mutex_lock(&c_lock); f_slow_ua = true; c_reset_device(); c_ua[0] = 1u; pthread_mutex_unlock(&c_lock);
+    job_start(&r, false, 100u, 8u, 0); while (!__atomic_load_n(&c_slow, __ATOMIC_ACQUIRE)) real_sleep(100000);
+    f_hold_sync = false; pthread_join(s.t, NULL); pthread_join(r.t, NULL);
+    CHECK(s.rc != 0 && r.rc == 0 && writes_stopped(), "SYNC %d, read %d", s.rc, r.rc);
+}
+static void s_synced_attention(void) {  // everything reported as done is on the flash when the device resets; the next command, a write, gets the UNIT ATTENTION
+    uint8_t *p = buffer(0x21); proofs_done(); CHECK(sm8845_ufs_write_blocks(WIN_FIRST, 8u, p, 0) == 0 && sm8845_ufs_sync() == 0, "write and SYNC");
+    pthread_mutex_lock(&c_lock); c_reset_device(); pthread_mutex_unlock(&c_lock); memset(c_count, 0, sizeof c_count);
+    CHECK(sm8845_ufs_write_blocks(WIN_FIRST + 50u, 8u, p, 0) == 0 && c_count[0x8a] >= 2u, "a write that got the UNIT ATTENTION is sent again: %u", c_count[0x8a]);
+    CHECK(sm8845_ufs_sync() == 0 && ctl("opd_ufs_cache_lost", false, 0) != 1, "writing stops though nothing reported as done was in the cache");
+}
+static void s_late_write(void) {        // the device carries out a write and resets; its answer to the write comes after the UNIT ATTENTION of a read
+    uint8_t *q = buffer(0); struct job w; proofs_done(); memset(c_count, 0, sizeof c_count);
+    pthread_mutex_lock(&c_lock); f_slow_lba = WIN_FIRST + 200u; pthread_mutex_unlock(&c_lock);
+    job_start(&w, true, 200u, 1u, 0x78); while (!__atomic_load_n(&c_slow, __ATOMIC_ACQUIRE)) real_sleep(100000);
+    pthread_mutex_lock(&c_lock); c_reset_device(); pthread_mutex_unlock(&c_lock);
+    CHECK(sm8845_ufs_read_blocks(WIN_FIRST + 100u, 8u, q) == 0, "a read is sent again after a UNIT ATTENTION");
+    pthread_join(w.t, NULL); CHECK(w.rc == 0, "write %d", w.rc);
+    CHECK(sm8845_ufs_sync() == 0 && ctl("opd_ufs_cache_lost", false, 0) != 1, "writing stops though the write was sent again");
+    CHECK(c_count[0x8a] >= 2u, "a write answered after the UNIT ATTENTION was not sent again: %u", c_count[0x8a]);
+}
+static void s_sync_late_answer(void) {  // a write is on its way when a SYNC goes out; the device takes the SYNC first, and its answer comes after the write's
+    uint8_t *q = buffer(0); struct job w; struct sjob s = { .rc = 99 }; const unsigned syncs = c_syncs;
+    f_hold_lba = WIN_FIRST + 200u; job_start(&w, true, 200u, 1u, 0x79); real_sleep(50000000);
+    pthread_mutex_lock(&c_lock); f_slow_sync = true; pthread_mutex_unlock(&c_lock);
+    pthread_create(&s.t, NULL, sync_run, &s); while (__atomic_load_n(&c_syncs, __ATOMIC_ACQUIRE) == syncs) real_sleep(1000000);
+    f_hold_lba = 0; pthread_join(w.t, NULL); pthread_join(s.t, NULL); CHECK(w.rc == 0 && s.rc == 0, "write %d, SYNC %d", w.rc, s.rc);
+    pthread_mutex_lock(&c_lock); c_reset_device(); c_ua[0] = 1u; pthread_mutex_unlock(&c_lock);
+    CHECK(sm8845_ufs_read_blocks(WIN_FIRST + 100u, 8u, q) == 0, "a read is sent again after a UNIT ATTENTION");
+    CHECK(writes_stopped(), "writes go on after a reset while the cache held a write the SYNC did not cover");
+}
+static void s_syncs_crossed(void) {     // two SYNCs on their way at once, the first answered last: the second covers every write, and nothing is lost
+    uint8_t *p = buffer(0x4a), *q = buffer(0); struct sjob a = { .rc = 99 }, b = { .rc = 99 }; const unsigned syncs = c_syncs;
+    CHECK(sm8845_ufs_write_blocks(WIN_FIRST, 8u, p, 0) == 0, "write");
+    pthread_mutex_lock(&c_lock); f_slow_sync = true; pthread_mutex_unlock(&c_lock);
+    pthread_create(&a.t, NULL, sync_run, &a); while (__atomic_load_n(&c_syncs, __ATOMIC_ACQUIRE) == syncs) real_sleep(1000000);
+    CHECK(sm8845_ufs_write_blocks(WIN_FIRST + 8u, 8u, p, 0) == 0, "write"); pthread_create(&b.t, NULL, sync_run, &b);
+    pthread_join(a.t, NULL); pthread_join(b.t, NULL); CHECK(a.rc == 0 && b.rc == 0, "SYNC %d, SYNC %d", a.rc, b.rc);
+    pthread_mutex_lock(&c_lock); c_reset_device(); pthread_mutex_unlock(&c_lock);
+    CHECK(sm8845_ufs_read_blocks(WIN_FIRST + 100u, 8u, q) == 0, "a read is sent again after a UNIT ATTENTION");
+    CHECK(sm8845_ufs_write_blocks(WIN_FIRST + 16u, 8u, p, 0) == 0 && sm8845_ufs_sync() == 0 && ctl("opd_ufs_cache_lost", false, 0) != 1,
+          "writing stops though every write was covered by a SYNC");
+}
+static void s_late_fua(void) {          // a write with force unit access is answered after writing stopped: it fails too, so that every write does
+    uint8_t *p = buffer(0x63), *q = buffer(0); struct job w; CHECK(sm8845_ufs_write_blocks(WIN_FIRST, 8u, p, 0) == 0, "write"); proofs_done();
+    pthread_mutex_lock(&c_lock); f_slow_lba = WIN_FIRST + 200u; pthread_mutex_unlock(&c_lock);
+    g_fua = 1; job_start(&w, true, 200u, 1u, 0x64); while (!__atomic_load_n(&c_slow, __ATOMIC_ACQUIRE)) real_sleep(100000);
+    pthread_mutex_lock(&c_lock); c_reset_device(); pthread_mutex_unlock(&c_lock);
+    CHECK(sm8845_ufs_read_blocks(WIN_FIRST + 100u, 8u, q) == 0, "a read is sent again after a UNIT ATTENTION");
+    pthread_join(w.t, NULL); g_fua = 0; CHECK(w.rc != 0 && writes_stopped(), "a write answered after writing stopped reported success: %d", w.rc);
+}
+static void s_ua_lost(void) {           // the read that takes the UNIT ATTENTION gets no answer; no-attention: the reset of the controller after it reports nothing
+    uint8_t *p = buffer(0x61), *q = buffer(0); CHECK(sm8845_ufs_write_blocks(WIN_FIRST, 8u, p, 0) == 0, "write");
+    pthread_mutex_lock(&c_lock); c_reset_device(); c_ua[0] = 1u; f_mute_ua = true; pthread_mutex_unlock(&c_lock);
+    CHECK(sm8845_ufs_read_blocks(WIN_FIRST + 100u, 8u, q) == 0 && c_resets == 1u, "a read without an answer, %u resets", c_resets);
+    CHECK(writes_stopped(), "writes go on after a command without an answer while the cache held a write");
+}
+static void s_ua_ocs(void) {            // the answer that carries the UNIT ATTENTION comes with a controller error
+    uint8_t *p = buffer(0x62), *q = buffer(0); CHECK(sm8845_ufs_write_blocks(WIN_FIRST, 8u, p, 0) == 0, "write");
+    pthread_mutex_lock(&c_lock); c_reset_device(); c_ua[0] = 1u; f_ocs_ua = true; pthread_mutex_unlock(&c_lock);
+    CHECK(sm8845_ufs_read_blocks(WIN_FIRST + 100u, 8u, q) == 0, "a read is sent again after a controller error");
+    CHECK(writes_stopped(), "writes go on after a UNIT ATTENTION that came with a controller error while the cache held a write");
+}
+static void s_quiet_reset(void) {       // a reset of the controller with a write in the cache; no-attention: the device is not reset, and its cache is as it was
+    uint8_t *p = buffer(0x48); CHECK(sm8845_ufs_write_blocks(WIN_FIRST, 8u, p, 0) == 0, "write");
+    CHECK(ask_reset() >= 0 && c_resets == 1u, "%u resets", c_resets);
+    if (!c_no_attention) { CHECK(writes_stopped(), "writes go on after the device reported a reset while its cache held a write"); return; }
+    CHECK(sm8845_ufs_write_blocks(WIN_FIRST + 8u, 8u, p, 0) == 0 && sm8845_ufs_sync() == 0 && ctl("opd_ufs_cache_lost", false, 0) != 1,
+          "writing stops after a reset that the device did not report");
+}
+static void *back_writer(void *arg) {   // into the cache, with a SYNC now and then; reads nothing back, since a lost cache gives old data
+    const uint32_t me = (uint32_t)(uintptr_t)arg; uint32_t seed = me * 31u + 7u; uint8_t *p = (uint8_t *)take(64u * 4096u);
+    for (int round = 0; round < 60; ++round) {
+        const uint32_t n = 1u + rnd(&seed) % 64u, at = me * SPAN + rnd(&seed) % (SPAN - n);
+        for (uint32_t i = 0; i < n * 1024u; ++i) ((uint32_t *)p)[i] = (me << 28) ^ ((uint32_t)round << 16) ^ i;
+        if (sm8845_ufs_write_blocks(WIN_FIRST + at, n, p, 0) != 0) __atomic_fetch_add(&g_errors, 1, __ATOMIC_RELAXED);
+        if (round % 4 == 3 && sm8845_ufs_sync() != 0) __atomic_fetch_add(&g_errors, 1, __ATOMIC_RELAXED);
+    }
+    return NULL;
+}
+static void s_write_back(void) {        // writes into the cache under resets: once a reset may have cost the cache writes, writing stops
+    pthread_t t[4], r; g_stop = false; pthread_create(&r, NULL, resetter, NULL);
+    for (uintptr_t i = 0; i < 4u; ++i) pthread_create(&t[i], NULL, back_writer, (void *)i);
+    for (unsigned i = 0; i < 4u; ++i) pthread_join(t[i], NULL);
+    g_stop = true; pthread_join(r, NULL); CHECK(c_resets, "no reset");
+    if (ctl("opd_ufs_cache_lost", false, 0) != 1) { uint8_t *p = buffer(0x49); CHECK(!g_errors && sm8845_ufs_write_blocks(WIN_FIRST, 8u, p, 0) == 0 && sm8845_ufs_sync() == 0, "%d errors, and the cache was not taken as lost", g_errors); }
+    else CHECK(g_errors && writes_stopped(), "%u resets, %d errors", c_resets, g_errors);
+}
 static void s_no_link(void) {   // the link never comes back: errors for everybody, no hang, no write
     uint8_t *p = buffer(1); f_nolink = 1; f_op = 0x88; f_mute = 1;
     CHECK(sm8845_ufs_read_blocks(WIN_FIRST, 8u, p) != 0 && sm8845_ufs_write_blocks(WIN_FIRST, 8u, p, 0) != 0 && sm8845_ufs_sync() != 0, "a disk without a link answers");
@@ -619,15 +819,20 @@ static const struct { const char *name; void (*fn)(void); int want; } g_all[] = 
     { "no_stop_many", s_no_stop_many, 42 }, { "preconditions", s_preconditions, 0 }, { "proof_reset", s_proof_reset, 0 }, { "switch_load", s_switch_load, 0 },
     { "plain", s_plain, 0 }, { "sync", s_sync, 0 }, { "errors", s_errors, 0 }, { "silent", s_silent, 0 }, { "silent_sync", s_silent_sync, 0 }, { "resets", s_resets, 0 },
     { "no_link", s_no_link, 0 }, { "old_ways", s_old_ways, 0 }, { "parallel", s_parallel, 0 }, { "parallel_write", s_parallel_write, 0 }, { "no_stop", s_no_stop, 42 },
+    { "lost_cache", s_lost_cache, 0 }, { "device_reset", s_device_reset, 0 }, { "late_attention", s_late_attention, 0 }, { "piece_attention", s_piece_attention, 0 },
+    { "open_reset", s_open_reset, 0 }, { "write_back", s_write_back, 0 }, { "sync_race", s_sync_race, 0 }, { "sync_overtaken", s_sync_overtaken, 0 },
+    { "synced_attention", s_synced_attention, 0 }, { "late_write", s_late_write, 0 }, { "quiet_reset", s_quiet_reset, 0 },
+    { "sync_late_answer", s_sync_late_answer, 0 }, { "syncs_crossed", s_syncs_crossed, 0 }, { "ua_lost", s_ua_lost, 0 }, { "late_fua", s_late_fua, 0 }, { "ua_ocs", s_ua_ocs, 0 },
     { "bystander", s_bystander, 0 }, { "coherent", s_coherent, 0 }, { "switches", s_switches, 0 }, { "booster", s_booster, 0 }, { "pages", s_pages, 0 }, { "errors_pages", s_errors_pages, 0 }, { "resets_pages", s_resets_pages, 0 } };
 
-// scenario [plain-controller | half-controller | data-controller | one-slot | unknown-link | stream-2 | stream-3 | stream-5 | forgets-1 ... forgets-8] [switch=value | boot-arg=value ...]
+// scenario [plain-controller | half-controller | data-controller | one-slot | unknown-link | stream-2 | stream-3 | stream-5 | forgets-1 ... forgets-8 |
+//           lose-cache | no-attention | fua] [switch=value | boot-arg=value ...]
 int main(int argc, char **argv) {
     unsigned args = 2; void (*fn)(void) = NULL; int want = 0;
     for (unsigned i = 0; i < sizeof g_all / sizeof g_all[0] && argc > 1; ++i) if (!strcmp(argv[1], g_all[i].name)) { fn = g_all[i].fn; want = g_all[i].want; }
     if (!fn) return 2;
     g_loud = getenv("UFS_SIM_LOG") != NULL;
-    for (int i = 2; i < argc; ++i) { char *v = strchr(argv[i], '='); if (!v) { if (!strcmp(argv[i], "half-controller")) c_half = true; else if (!strcmp(argv[i], "data-controller")) c_half_data = true; else if (!strcmp(argv[i], "one-slot")) c_one_slot = true; else if (!strcmp(argv[i], "unknown-link")) c_no_gear = true; else if (!strncmp(argv[i], "stream-", 7)) t_wrong = atoi(argv[i] + 7);
+    for (int i = 2; i < argc; ++i) { char *v = strchr(argv[i], '='); if (!v) { if (!strcmp(argv[i], "half-controller")) c_half = true; else if (!strcmp(argv[i], "data-controller")) c_half_data = true; else if (!strcmp(argv[i], "one-slot")) c_one_slot = true; else if (!strcmp(argv[i], "unknown-link")) c_no_gear = true; else if (!strcmp(argv[i], "lose-cache")) c_lose = true; else if (!strcmp(argv[i], "no-attention")) c_no_attention = true; else if (!strcmp(argv[i], "fua")) g_fua = 1; else if (!strncmp(argv[i], "stream-", 7)) t_wrong = atoi(argv[i] + 7);
 #ifdef HAVE_SLEEP
         else if (!strncmp(argv[i], "forgets-", 8)) g_lost = atoi(argv[i] + 8);
 #endif

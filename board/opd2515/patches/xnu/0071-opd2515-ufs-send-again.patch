@@ -1,35 +1,109 @@
-# A storage request that came back with an error is sent again, up to three times; for half a minute when the device is busy.
+# A storage request that failed is sent again when the device does not have it, and writing stops when the device may have lost confirmed writes.
 #
-# The device may answer BUSY, TASK SET FULL or UNIT ATTENTION at any time; Linux sends such a request again. Here the error went
-# to the disk above. RamBlock answers a failed write or SYNCHRONIZE CACHE by refusing every further write until the restart.
-# - READ, WRITE and SYNCHRONIZE CACHE only. Writing the same blocks twice and emptying the cache twice change nothing.
-# - BUSY and TASK SET FULL are waited for by the clock, 30 s, with pauses of 4 to 100 ms, and cost no attempt. Linux does the same:
-#   ADD_TO_MLQUEUE in scsi_decide_disposition() (v6.12 drivers/scsi/scsi_error.c:1990-2004), ended by scsi_cmd_runtime_exceeced()
-#   (scsi_lib.c:752), six times SD_TIMEOUT for a disk.
-# - A request without any answer is sent again only if it is a read: a write may still be carried out later.
+# The device may answer BUSY, TASK SET FULL or UNIT ATTENTION at any time. Here the error went to the disk above. RamBlock answers a failed write
+# or SYNCHRONIZE CACHE by refusing every further write until the restart.
+# - READ, WRITE and SYNCHRONIZE CACHE only.
+# - BUSY and TASK SET FULL: the device did not take the request. It is waited for by the clock, 30 s, with pauses of 4 to 100 ms, and costs no
+#   attempt. Linux does the same: ADD_TO_MLQUEUE in scsi_decide_disposition() (v6.12 drivers/scsi/scsi_error.c:1990-2004), ended by
+#   scsi_cmd_runtime_exceeced() (scsi_lib.c:752), six times SD_TIMEOUT for a disk.
+# - A read is sent again after any other error, up to three times, and once without an answer.
+# - A WRITE or SYNCHRONIZE CACHE is sent again only when the device does not have it: after BUSY, TASK SET FULL, or UNIT ATTENTION, with
+#   which the device has not run it (SAM-5, unit attention condition). After another error it may have reached the flash in part, and
+#   without an answer the device may still carry it out, after a newer write: the error goes to the caller.
+# - A write without force unit access goes to the cache of the device, and a reset of the device may empty that cache without writing it to the
+#   flash; JESD220 does not say that it survives. Such a write of LUN 0 counts as done when it comes back good, and a SYNCHRONIZE CACHE covers
+#   only the writes that had come back before it went out: the device may take a write that was still on its way after the SYNC. The UNIT
+#   ATTENTION of a reset (ASC 29h), a deferred error, or a CHECK CONDITION without sense data on LUN 0, while the cache may hold such a write
+#   that was reported as done, makes every later write and SYNCHRONIZE CACHE of LUN 0 fail until the restart (kern.opd_ufs_cache_lost=1),
+#   whichever command got that answer. Linux sends the request again and trusts the cache; here nothing is reported as safe on the flash that
+#   may not be there. Reads go on. Other unit attentions (2Ah parameters changed, 5Eh power condition, 3Fh operating conditions) report a
+#   change, not a loss, and a reset is reported with 29h before any of them (SAM-5).
+# - A command of LUN 0 that ends without an answer that can be read (no answer, taken away by a reset of the controller, or a controller error
+#   without a Response UPIU of its own task tag) counts as such an answer: the UNIT ATTENTION may have gone to it, and nobody else reports it.
+#   On a real controller reset the device usually reports a reset of its own anyway, so with writes in its cache that no SYNC covered, one
+#   request without an answer stops all writing to LUN 0 until the restart. The price is persistence, not data: nothing is reported as on the
+#   flash that may not be.
+# - A write that comes back good after such an answer was looked at since it went out may have been taken before the reset, since the answers
+#   come in any order: it is sent again, as after a UNIT ATTENTION, instead of counting as done. A write that comes back good once writing has
+#   stopped fails too, with or without force unit access.
+# - A SYNCHRONIZE CACHE is done only once every answer to a command that was on its way when it came back has been looked at: the UNIT ATTENTION
+#   goes to whichever command the device takes first after its reset, which may be one sent after the SYNC, and that one may come back later.
 # - Each request without an answer costs its slot. The disk is given up when eight are lost, or all of them (ufs-qd below 8).
 # - Not before the disk is ready: the probe at the start expects some errors.
-# kern.opd_ufs_recover (1; 0 = as before), kern.opd_ufs_retries counts.
+# kern.opd_ufs_recover (1; 0 = nothing is sent again, the cache rule stays), kern.opd_ufs_retries counts.
 diff --git a/bsd/dev/opd2515_ufs_queue.h b/bsd/dev/opd2515_ufs_queue.h
-index 103f062..cdb23b6 100644
+index 103f062..021582e 100644
 --- a/bsd/dev/opd2515_ufs_queue.h
 +++ b/bsd/dev/opd2515_ufs_queue.h
-@@ -391,6 +391,13 @@ static inline void opd_ufs_q_free_slot(OpdUfsQueueState *st, uint32_t slot) {
+@@ -391,6 +391,66 @@ static inline void opd_ufs_q_free_slot(OpdUfsQueueState *st, uint32_t slot) {
      st->cur_inflight = opd_ufs_popcount32(st->in_flight_mask);
  }
  
-+/* Whether a request that failed is sent again. scsi_op: the first byte of its SCSI command, 0 when it is none. answered: the controller came back
-+   with a result, or was reset; otherwise nobody knows what became of it. SYNCHRONIZE CACHE changes nothing when it is done twice. */
-+static inline bool opd_ufs_send_again(bool read, bool write, uint8_t scsi_op, bool answered, uint32_t turn) {
++/* How a request that failed ended, for opd_ufs_send_again(). */
++enum {
++    OPD_UFS_NO_ANSWER = 0,  /* nobody knows what became of it: the device may still carry it out */
++    OPD_UFS_ERROR,          /* an error came back; a write may have reached the flash in part */
++    OPD_UFS_BUSY,           /* BUSY or TASK SET FULL: the device did not take it */
++    OPD_UFS_GONE            /* the device does not have it: a UNIT ATTENTION answered it, or a reset of the controller took it away and the
++                               device reported a reset of its own; or a write it answered may have been in its cache when it reported one */
++};
++
++/*
++ * Whether a request that failed is sent again. scsi_op: the first byte of its SCSI command, 0 when it is none. A read changes nothing: it is sent
++ * again after any answer, and once without one. A WRITE or SYNCHRONIZE CACHE only when the device does not have it, since one it may have carried
++ * out in part, or may still carry out, could land after a newer write. Whether the cache of the device still holds the writes it had reported as
++ * done is another question (opd_ufs_loses_cache()), and the caller's.
++ */
++static inline bool opd_ufs_send_again(bool read, bool write, uint8_t scsi_op, int how, uint32_t turn) {
 +    if (!read && !write && scsi_op != 0x35u) return false;
-+    return answered || (read && turn == 0u);
++    if (how == OPD_UFS_BUSY || how == OPD_UFS_GONE) return true;
++    return read && (how == OPD_UFS_ERROR || turn == 0u);
++}
++
++/* The sense data of a Response UPIU with CHECK CONDITION (JESD220 10.7.2): its length at byte 32, then fixed (SPC-4 4.5.3) or descriptor
++   format (4.5.2). known: there was some. */
++typedef struct {
++    uint8_t key, asc, ascq;
++    bool deferred, known;
++} OpdUfsSense;
++
++static inline OpdUfsSense opd_ufs_sense(const uint8_t resp[64]) {
++    OpdUfsSense s = { 0u, 0u, 0u, false, false };
++    const uint32_t len = ((uint32_t)resp[32] << 8) | resp[33];
++    const uint8_t code = resp[34] & 0x7fu;
++    if (resp[0] != 0x21u || resp[7] != 0x02u) return s;
++    if ((code == 0x70u || code == 0x71u) && len >= 14u) {
++        s.key = resp[36] & 0x0fu; s.asc = resp[46]; s.ascq = resp[47]; s.deferred = code == 0x71u; s.known = true;
++    } else if ((code == 0x72u || code == 0x73u) && len >= 4u) {
++        s.key = resp[35] & 0x0fu; s.asc = resp[36]; s.ascq = resp[37]; s.deferred = code == 0x73u; s.known = true;
++    }
++    return s;
++}
++
++/* UNIT ATTENTION (SAM-5, unit attention condition): the device has not run the command. It reports a reset, for one, to the first command
++   after it. */
++static inline bool opd_ufs_unit_attention(const uint8_t resp[64]) {
++    const OpdUfsSense s = opd_ufs_sense(resp);
++    return s.known && s.key == 0x06u;
++}
++
++/*
++ * Whether an answer of LUN 0 says that writes the device had reported as done may be gone from its cache: the UNIT ATTENTION of a reset (ASC
++ * 29h, POWER ON, RESET, OR BUS DEVICE RESET OCCURRED, any qualifier: after a reset the cache may be empty, and JESD220 does not say otherwise),
++ * a deferred error (about such a write), or a CHECK CONDITION without sense data. A reset is reported with 29h before any other unit attention
++ * (SAM-5), so no other one has to stand for it; the others say that something changed, not that something was dropped (2Ah PARAMETERS CHANGED,
++ * 5Eh low power conditions, 3Fh operating conditions), and the driver itself changes nothing but the power mode, to Active.
++ */
++static inline bool opd_ufs_loses_cache(const uint8_t resp[64]) {
++    const OpdUfsSense s = opd_ufs_sense(resp);
++    return resp[0] == 0x21u && resp[7] == 0x02u && (!s.known || (s.key == 0x06u && s.asc == 0x29u) || s.deferred);
 +}
 +
  #ifdef __cplusplus
  }
  #endif
 diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
-index 514b0fd..5910ad1 100644
+index 514b0fd..bd656b4 100644
 --- a/bsd/dev/sm8845_ufs.c
 +++ b/bsd/dev/sm8845_ufs.c
 @@ -27,6 +27,7 @@
@@ -40,7 +114,7 @@ index 514b0fd..5910ad1 100644
  
  #include "opd2515_ufs_queue.h"
  
-@@ -165,6 +166,17 @@ static uint64_t g_read_ops;
+@@ -165,6 +166,43 @@ static uint64_t g_read_ops;
  static uint64_t g_read_blocks;
  static volatile uint32_t g_ufs_read_active;
  static void (*g_ufs_io_boost_hook)(void);
@@ -55,10 +129,36 @@ index 514b0fd..5910ad1 100644
 + */
 +#define UFS_BUSY_US         30000000ULL
 +static const char g_busy[] = "the device is busy";
++static const char g_attention[] = "unit attention";
++static const char g_across_reset[] = "write answered across a reset of the device";
++/*
++ * A write without force unit access goes to the cache of the device, which only SYNCHRONIZE CACHE empties onto the flash; a reset of the device
++ * may empty it without that. g_acked counts such writes of LUN 0 that came back good, before anybody is told. A SYNC covers the writes that had
++ * come back before it went out: the device may take one that was still on its way after the SYNC. g_synced is the most a good SYNC covered.
++ * They differ while the cache may hold a write that was reported as done. An answer that says such writes may be gone (opd_ufs_loses_cache())
++ * while they differ sets opd_ufs_cache_lost, and every later write and SYNC of LUN 0 fails until the restart: nothing may be reported as safe
++ * on the flash that is not, and nothing new is built on what was lost. RamBlock stops writing at the first one that fails. Reads go on.
++ * A command of LUN 0 that ends without an answer that can be read counts as such an answer: the UNIT ATTENTION may have gone to it, and a
++ * reset of the controller after it does not reset the device again, so nobody else reports it. A controller error (OCS) with a Response UPIU
++ * of the command's own task tag is read; the Response UPIU is cleared before each command goes out.
++ * g_drops counts such answers: a write that comes back good after one was looked at since it went out may have been taken before the reset
++ * (the answers come in any order), so it is sent again (g_across_reset) instead of being counted as done. A write that comes back good
++ * after opd_ufs_cache_lost was set fails as well, with or without force unit access.
++ */
++static uint32_t g_acked, g_synced, g_drops;
++static uint32_t g_slot_acked[OPD_UFS_MAX_SLOTS];        /* g_acked when the slot's request went out */
++static uint32_t g_slot_drops[OPD_UFS_MAX_SLOTS];        /* g_drops when the slot's request went out */
++static uint32_t g_unread;                               /* slots whose answer nobody has looked at yet; under g_q_lock */
++static uint32_t g_looked[OPD_UFS_MAX_SLOTS];            /* answers looked at, per slot; under g_q_lock */
++static uint32_t g_sync_waits;                           /* SYNCs that wait for answers to be looked at */
++static int opd_ufs_cache_lost;
++static const char g_lost_writes[] = "the device may have lost writes it had reported as done";
++SYSCTL_INT(_kern, OID_AUTO, opd_ufs_cache_lost, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd_ufs_cache_lost, 0,
++    "1: the device may have lost writes it had reported as done; every write and SYNC fails until the restart");
  
  static inline uint32_t
  rd32(vm_offset_t a)
-@@ -500,7 +512,7 @@ ufs_release_slot(uint32_t slot, bool timed_out)
+@@ -500,7 +538,7 @@ ufs_release_slot(uint32_t slot, bool timed_out)
  	lck_spin_lock(&g_q_lock);
  	if (timed_out) {
  		opd_ufs_q_mark_timeout(&g_q, slot);
@@ -67,7 +167,126 @@ index 514b0fd..5910ad1 100644
  			g_dead = true;
  		}
  	}
-@@ -601,7 +613,10 @@ ufs_submit(const struct ufs_cmd *c, const void *src, uint32_t *slot_out, uint64_
+@@ -510,6 +548,99 @@ ufs_release_slot(uint32_t slot, bool timed_out)
+ 	thread_wakeup_one(&g_q);
+ }
+ 
++/* An answer of LUN 0 (opd_ufs_loses_cache()); NULL: the command ended without one that can be read. */
++static void
++ufs_note_cache(const uint8_t *resp)
++{
++	if (resp != NULL && !opd_ufs_loses_cache(resp)) {
++		return;
++	}
++	/* first g_drops, then g_acked; ufs_finish() the other way round: one of the two sees the other */
++	__atomic_fetch_add(&g_drops, 1u, __ATOMIC_SEQ_CST);
++	if (__atomic_load_n(&g_acked, __ATOMIC_SEQ_CST) != __atomic_load_n(&g_synced, __ATOMIC_SEQ_CST) &&
++	    __atomic_exchange_n(&opd_ufs_cache_lost, 1, __ATOMIC_ACQ_REL) == 0) {
++		if (resp == NULL) {
++			ufs_log("the device may have lost writes it had reported as done (a command got no answer): every later write and SYNC fails\n");
++			sm8845_usbcon_printf("[ufs] cache of the device may be lost (a command got no answer): writes stop until the restart\r\n");
++			return;
++		}
++		const OpdUfsSense s = opd_ufs_sense(resp);
++		ufs_log("the device may have lost writes it had reported as done (sense %x/%02x/%02x%s): every later write and SYNC fails\n", s.key, s.asc,
++		    s.ascq, s.deferred ? ", deferred" : "");
++		sm8845_usbcon_printf("[ufs] cache of the device may be lost (sense %x/%02x/%02x%s): writes stop until the restart\r\n", s.key, s.asc, s.ascq,
++		    s.deferred ? ", deferred" : "");
++	}
++}
++
++/* g_acked and g_drops when a request went out. */
++struct ufs_sent {
++	uint32_t acked, drops;
++};
++
++/* An answer was looked at: slot gives the command, resp what came back (NULL: nothing did). Before the slot is given back. */
++static struct ufs_sent
++ufs_looked_at(const struct ufs_cmd *c, uint32_t slot, const uint8_t *resp)
++{
++	if (!c->nop && !c->query && c->upiu[2] == 0u) {
++		ufs_note_cache(resp);
++	}
++	boolean_t intr = ml_set_interrupts_enabled(FALSE);
++	lck_spin_lock(&g_q_lock);
++	const struct ufs_sent sent = { g_slot_acked[slot], g_slot_drops[slot] };
++	g_unread &= ~(1u << slot);
++	g_looked[slot]++;
++	const bool waiting = g_sync_waits != 0u;
++	lck_spin_unlock(&g_q_lock);
++	(void)ml_set_interrupts_enabled(intr);
++	if (waiting) {
++		thread_wakeup(&g_unread);
++	}
++	return sent;
++}
++
++/*
++ * SYNCHRONIZE CACHE came back good; acked: g_acked when it went out. A UNIT ATTENTION goes to whichever command the device takes first after
++ * its reset, which may be one sent after the SYNC, and its answer may come after the SYNC's: so every answer to a command that was on its way
++ * when this one came back is looked at first.
++ */
++static const char *
++ufs_synced(uint32_t acked)
++{
++	uint32_t seen[OPD_UFS_MAX_SLOTS];
++	boolean_t intr = ml_set_interrupts_enabled(FALSE);
++	lck_spin_lock(&g_q_lock);
++	uint32_t left = g_unread;
++	memcpy(seen, g_looked, sizeof(seen));
++	g_sync_waits++;
++	for (;;) {
++		for (uint32_t rest = left; rest != 0u; rest &= rest - 1u) {
++			const uint32_t s = (uint32_t)__builtin_ctz(rest);
++			if ((g_unread & (1u << s)) == 0u || g_looked[s] != seen[s]) {
++				left &= ~(1u << s);
++			}
++		}
++		if (left == 0u) {
++			break;
++		}
++		assert_wait_timeout(&g_unread, THREAD_UNINT, 10, NSEC_PER_MSEC);
++		lck_spin_unlock(&g_q_lock);
++		(void)ml_set_interrupts_enabled(intr);
++		thread_block(THREAD_CONTINUE_NULL);
++		intr = ml_set_interrupts_enabled(FALSE);
++		lck_spin_lock(&g_q_lock);
++	}
++	g_sync_waits--;
++	lck_spin_unlock(&g_q_lock);
++	(void)ml_set_interrupts_enabled(intr);
++	if (__atomic_load_n(&opd_ufs_cache_lost, __ATOMIC_ACQUIRE) != 0) {
++		return g_lost_writes;
++	}
++	uint32_t was = __atomic_load_n(&g_synced, __ATOMIC_SEQ_CST);
++	while ((int32_t)(acked - was) > 0 && !__atomic_compare_exchange_n(&g_synced, &was, acked, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
++	}
++	return NULL;
++}
++
+ /*
+  * Send a UFS command on any free slot (or slot 0 if c->nop); ufs_finish waits for it.
+  * If c->read && dst != NULL, copies read data out of the slot's bounce buffer before releasing.
+@@ -584,8 +715,18 @@ ufs_submit(const struct ufs_cmd *c, const void *src, uint32_t *slot_out, uint64_
+ 
+ 	/* Mark slot in-flight and ring UTRLDBR bit for this slot */
+ 	{
++		const bool lun0 = !c->nop && !c->query && c->upiu[2] == 0u;
+ 		boolean_t intr = ml_set_interrupts_enabled(FALSE);
+ 		lck_spin_lock(&g_q_lock);
++		if (lun0 && (c->write || c->upiu[16] == 0x35u) && __atomic_load_n(&opd_ufs_cache_lost, __ATOMIC_ACQUIRE) != 0) {
++			lck_spin_unlock(&g_q_lock);
++			(void)ml_set_interrupts_enabled(intr);
++			ufs_release_slot(slot, false);
++			return g_lost_writes;
++		}
++		g_slot_acked[slot] = __atomic_load_n(&g_acked, __ATOMIC_SEQ_CST);
++		g_slot_drops[slot] = __atomic_load_n(&g_drops, __ATOMIC_SEQ_CST);
++		g_unread |= 1u << slot;
+ 		(void)opd_ufs_q_mark_inflight(&g_q, slot);
+ 		if (__atomic_load_n(&g_irq_enabled, __ATOMIC_ACQUIRE) == 0u) {
+ 			wr32(g_hc + REG_IS, IS_UTRCS);
+@@ -601,7 +742,10 @@ ufs_submit(const struct ufs_cmd *c, const void *src, uint32_t *slot_out, uint64_
  	return NULL;
  }
  
@@ -79,7 +298,24 @@ index 514b0fd..5910ad1 100644
  static const char *
  ufs_finish(const struct ufs_cmd *c, uint32_t slot, uint64_t t0, void *dst, uint8_t *resp, uint64_t timeout_us, bool *timed_out)
  {
-@@ -703,20 +718,54 @@ ufs_finish(const struct ufs_cmd *c, uint32_t slot, uint64_t t0, void *dst, uint8
+@@ -662,6 +806,7 @@ ufs_finish(const struct ufs_cmd *c, uint32_t slot, uint64_t t0, void *dst, uint8
+ 		ufs_log("TIMEOUT slot=%u diag: IS=%#x IE=%#x HCS=%#x DBR=%#x UECPA=%#x UECDL=%#x\n",
+ 		    slot, rd32(g_hc + REG_IS), rd32(g_hc + REG_IE), rd32(g_hc + REG_HCS),
+ 		    rd32(g_hc + REG_UTRLDBR), rd32(g_hc + REG_UECPA), rd32(g_hc + REG_UECDL));
++		(void)ufs_looked_at(c, slot, NULL);
+ 		ufs_release_slot(slot, true);
+ 		*timed_out = true;
+ 		return "slot completion timeout";
+@@ -685,6 +830,8 @@ ufs_finish(const struct ufs_cmd *c, uint32_t slot, uint64_t t0, void *dst, uint8
+ 		}
+ 	}
+ 
++	const bool answered = ocs == 0u || (local_resp[0] == 0x21u && local_resp[3] == (uint8_t)slot);
++	const struct ufs_sent sent = ufs_looked_at(c, slot, answered ? local_resp : NULL);
+ 	ufs_release_slot(slot, false);
+ 
+ 	if (ocs != 0u) {
+@@ -703,20 +850,77 @@ ufs_finish(const struct ufs_cmd *c, uint32_t slot, uint64_t t0, void *dst, uint8
  		}
  		return NULL;
  	}
@@ -87,15 +323,39 @@ index 514b0fd..5910ad1 100644
 +		return g_busy;
 +	}
  	if (local_resp[6] != 0 || local_resp[7] != 0) {
- 		return "device response/SCSI status error";
+-		return "device response/SCSI status error";
++		return opd_ufs_unit_attention(local_resp) ? g_attention : "device response/SCSI status error";
  	}
- 	return NULL;
+-	return NULL;
++	if (c->write && c->upiu[2] == 0u) {
++		bool across = false;
++		if ((c->upiu[17] & 0x08u) == 0u) {      /* WRITE(16) without FUA */
++			__atomic_fetch_add(&g_acked, 1u, __ATOMIC_SEQ_CST);
++			across = __atomic_load_n(&g_drops, __ATOMIC_SEQ_CST) != sent.drops;
++		}
++		if (__atomic_load_n(&opd_ufs_cache_lost, __ATOMIC_ACQUIRE) != 0) {
++			return g_lost_writes;
++		}
++		if (across) {
++			return g_across_reset;
++		}
++	}
++	return c->upiu[16] == 0x35u && c->upiu[2] == 0u ? ufs_synced(sent.acked) : NULL;
++}
++
++/* How a request that failed ended (opd_ufs_send_again()). */
++static int
++ufs_failed_how(const char *err, bool timed_out)
++{
++	if (timed_out) {
++		return OPD_UFS_NO_ANSWER;
++	}
++	return err == g_busy ? OPD_UFS_BUSY : err == g_attention || err == g_across_reset ? OPD_UFS_GONE : OPD_UFS_ERROR;
  }
  
 +/*
-+ * A finished request that reported an error (unit attention, for one) is sent again up to three times, and a device that is busy is asked again
-+ * for half a minute; one without an answer is sent again only when it is a read. SYNCHRONIZE CACHE too: it may be done twice, and one that
-+ * failed stops all writing to the Data disk until the restart.
++ * A request that failed is sent again as opd_ufs_send_again() says, up to three times; a device that is busy is asked again for half a minute.
++ * A WRITE or SYNCHRONIZE CACHE that fails stops all writing to the Data disk until the restart (RamBlock).
 + */
  static const char *
  run_cmd_slot_inner(const struct ufs_cmd *c, void *dst, const void *src, uint8_t *resp, uint64_t timeout_us)
@@ -123,10 +383,11 @@ index 514b0fd..5910ad1 100644
 +			return err;     /* refused or no controller: nothing was sent */
 +		}
 +		err = ufs_finish(c, slot, t0, dst, resp, timeout_us, &timed_out);
-+		if (err == NULL || opd_ufs_recover == 0 || __atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0u || !opd_ufs_send_again(c->read, c->write, scsi_op, !timed_out, turn)) {
++		const int how = ufs_failed_how(err, timed_out);
++		if (err == NULL || opd_ufs_recover == 0 || __atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0u || !opd_ufs_send_again(c->read, c->write, scsi_op, how, turn)) {
 +			return err;
 +		}
-+		const bool busy = err == g_busy && now_us() - began < UFS_BUSY_US;
++		const bool busy = how == OPD_UFS_BUSY && now_us() - began < UFS_BUSY_US;
 +		if (!busy && ++turn == 4u) {
 +			ufs_log("request failed (%s), given up\n", err);
 +			return err;
