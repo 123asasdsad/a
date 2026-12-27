@@ -373,7 +373,8 @@ void onLinkLost(int reason) {
     gNet.linkSuppressed = true;
     gNet.assocResult = kAssocFailed;
     postLinkDown(true, reason);
-    if (pending && !entAccepted) postAssocResult();
+    // A radio being reset cannot identify the failed join, even if its old BSSID is still cached.
+    if (pending && !entAccepted) postAssocResult(!gNet.recovery.transient());
     IOLockUnlock(gNet.ioctlLock);
 }
 

@@ -1957,6 +1957,8 @@ static void postLink(bool up) { assert(ioctlMutex); if (up) ++gNet.linkUp; else 
 #include "../board/opd2515/package/Opd2515WifiNet.cpp"
 #undef OPD2515_WIFI_QUEUE_HOST_TEST
 
+static void checkAssocEvent(bool modern, uint32_t result, const uint8_t *bssid);
+
 static void testRetiringLinkLoss() {
     enum Case { Active, Queued, Dequeued, Cancelled, Manual, Recovery };
     for (auto scenario : {Active, Queued, Dequeued, Cancelled, Manual, Recovery}) {
@@ -1969,13 +1971,19 @@ static void testRetiringLinkLoss() {
         gNet.joinPending = scenario != Active && scenario != Manual && scenario != Cancelled;
         if (scenario == Dequeued) runQueueStep();  // B dequeued, draining A
         if (scenario == Manual) gNet.manualJoinGen = gNet.expectedJoinGen;
-        if (scenario == Recovery) gNet.recovery.begin();
+        const uint32_t epoch = scenario == Recovery ? opd2515_wifi_net_begin_recovery() : 0u;
         if (scenario == Cancelled) opd2515_wifi_req_disconnect();
         onLinkLost(1);
         const bool waiting = scenario == Queued || scenario == Dequeued;
         assert(gNet.joinPending == waiting && gNet.linkSuppressed == !waiting);
         assert(gNet.down == (waiting ? 0u : 1u));
-        assert(gNet.assoc == (scenario == Recovery ? 1u : 0u));
+        if (scenario == Recovery) {
+            checkAssocEvent(true, kAssocFailed, nullptr);
+            assert(gNet.recovery.finish(epoch, true, gNet.power, gNet.linkSuppressed));
+            recoveryActive = false;
+        } else {
+            assert(!gNet.assoc);
+        }
         if (scenario == Manual) assert(gNet.manualJoinGen == gNet.expectedJoinGen);
         opd2515_wifi_req_disconnect();
         runQueueStep();
@@ -2303,7 +2311,8 @@ static void testAssociationEventDuringRecovery() {
         onConnectDone(OPD_WIFI_RES_ASSOC_ACCEPTED); // late intermediate result
         assert(gNet.assoc == (accepted ? 1u : 0u));
         onLinkLost(1);
-        checkAssocEvent(modern, accepted ? kAssocOk : kAssocFailed, currentBssid);
+        // The nonzero status stub deliberately models a stale address during recovery.
+        checkAssocEvent(modern, accepted ? kAssocOk : kAssocFailed, accepted ? currentBssid : nullptr);
         assert(gNet.down == 1 && gNet.assocResult == kAssocFailed);
         assert(!gNet.joinPending && !gNet.enterpriseAssocAccepted);
         assert(gNet.recovery.finish(epoch, true, gNet.power, gNet.linkSuppressed));
@@ -2331,7 +2340,10 @@ static void testRejectedHandoff() {
         runQueueStep();
         const auto gen = gWifi.activeConnGen = gWifi.doneConnGen = gWifi.activeConnReq.gen;
         if (state == Accepted) onConnectDone(OPD_WIFI_RES_ASSOC_ACCEPTED);
-        if (state == Lost) onLinkLost(1);
+        if (state == Lost) {
+            onLinkLost(1);
+            checkAssocEvent(modern, kAssocFailed, currentBssid);
+        }
         if (state != LiveUi && state != LiveManual) {
             opd2515_wifi_req_disconnect();
             onConnectDone(OPD_WIFI_RES_FAIL); // A is stale during B's drain.
