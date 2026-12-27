@@ -590,9 +590,29 @@ static void testConnectorStatusReplies() {
     }
 }
 
+// Synthetic bus-0 vectors, oracle: OPPO SM8845 bff9b447 spmi-pmic-arb.c:1576-1636.
+static void testRepeaterChannels() {
+    const uint32_t ids[] = {0x17fd, 0x800007fd, 0x07fd, 0x07fd, 0x800007fd};
+    const uint32_t owners[] = {0, 2, 0, 0, 1};
+    auto pick = [&](uint32_t count) {
+        return findRepeaterChannel(true, count, [&](uint32_t i) { return ids[i]; },
+                                   [&](uint32_t i) { return owners[i]; });
+    };
+    CHECK(pick(0).apid == -1 && !pick(0).writable());
+    CHECK(pick(1).apid == -1); // high PPID bit must not alias
+    CHECK(pick(2).apid == 1 && !pick(2).writable());
+    CHECK(pick(3).apid == 2 && pick(3).writable());
+    CHECK(pick(5).apid == 3 && pick(5).writable());
+    CHECK(findRepeaterChannel(true, 4097, [](uint32_t i) { return i == 4096 ? 0x7fdu : 0u; },
+                              [](uint32_t) { return 0u; }).apid == 4096);
+    CHECK(findRepeaterChannel(false, 1, [](uint32_t) { return 0x7fd00u; },
+                              [](uint32_t) { return 0u; }).apid == 0);
+}
+
 int main() {
     testConnectorStatusReplies();
     testRepeaterTables();
+    testRepeaterChannels();
     testUcsiWireAndStockVectors();
     testUcsiStateMachine(kSm8845pStatusCci);
     testUcsiStateMachine(kFullStatusCci);
@@ -602,6 +622,6 @@ int main() {
     testBatterySleepPoll();
     testOtgVbusPolicyAndPackets();
     testPoweredPdDockCableLiveAndInterlock();
-    std::printf("usb_host_test: ALL PASS (10/10 suites)\n");
+    std::printf("usb_host_test: ALL PASS (11/11 suites)\n");
     return 0;
 }
