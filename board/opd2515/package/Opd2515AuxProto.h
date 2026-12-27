@@ -253,6 +253,23 @@ static inline uint32_t luxToBrightnessPct(int32_t milliLux) {
     return 100u;
 }
 
+// Compensate using actual panel output, but compare against the requested
+// endpoint so a ramp still in progress is not restarted on every ALS sample.
+static inline bool autoRampTarget(AutoBrightnessState &st, int32_t raw, uint32_t applied,
+                                  uint32_t live, uint64_t nowMs) {
+    st.lastRawMilliLux = raw;
+    st.compMilliLux = compensateUnderOledLux(raw, applied);
+    if (!st.enabled) return false;
+    const bool reset = st.anchorMilliLux < 0 || nowMs - st.lastStepMs > 3000;
+    if (reset) st.anchorMilliLux = st.compMilliLux;
+    else st.anchorMilliLux += (st.compMilliLux - st.anchorMilliLux) / 4;
+    st.lastStepMs = nowMs;
+    const uint32_t target = luxToBrightnessPct(st.anchorMilliLux);
+    if (target == live || (!reset && target < live + 2 && live < target + 2)) return false;
+    st.targetPct = target;
+    return true;
+}
+
 // Feed a new raw under-OLED lux reading. Returns true if brightness should step to *outPct.
 static inline bool autoBrightnessUpdate(AutoBrightnessState &st, int32_t rawMilliLux,
                                         uint32_t liveOledPct, uint64_t nowMs, uint32_t *outPct) {

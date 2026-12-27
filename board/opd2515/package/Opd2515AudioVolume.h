@@ -26,6 +26,8 @@
 #ifndef ICELAND_AUDIO_VOLUME_H
 #define ICELAND_AUDIO_VOLUME_H
 
+#include "OpdMicSession.h"
+
 namespace iceaud {
 
 // ---- A-1a: stream ownership ------------------------------------------------------------------------------------------------
@@ -160,8 +162,7 @@ template <uint32_t Cap>
 struct MicRing {
 	static_assert((Cap & (Cap - 1u)) == 0u && Cap > 0u, "MicRing capacity must be power-of-2");
 	int16_t buf[Cap];
-	uint32_t wr;
-	uint32_t rd;
+	opd_mic::Cursor cursor;
 	uint64_t pushed;
 	uint64_t popped;
 	uint64_t dropped;
@@ -171,8 +172,11 @@ struct MicRing {
 
 	uint32_t push(const int16_t *samples, uint32_t count) {
 		if (!samples || !count) return 0u;
-		const uint32_t w = __atomic_load_n(&wr, __ATOMIC_RELAXED);
-		const uint32_t r = __atomic_load_n(&rd, __ATOMIC_ACQUIRE);
+		const uint64_t ticket = cursor.snapshot();
+		if (!(ticket & opd_mic::Cursor::generation)) return 0u;
+		const uint32_t w = static_cast<uint32_t>(ticket);
+		const uint32_t r = __atomic_load_n(&cursor.read, __ATOMIC_ACQUIRE);
+		if (w - r > Cap) return 0u;
 		const uint32_t space = Cap - (w - r);
 		const uint32_t n = count < space ? count : space;
 		uint64_t localNz = 0u;
@@ -187,7 +191,7 @@ struct MicRing {
 				if (a > localPeak) localPeak = a;
 			}
 		}
-		__atomic_store_n(&wr, w + n, __ATOMIC_RELEASE);
+		if (!cursor.commit(ticket, n)) return 0u;
 		__atomic_fetch_add(&pushed, static_cast<uint64_t>(n), __ATOMIC_RELAXED);
 		if (count > n) {
 			__atomic_fetch_add(&dropped, static_cast<uint64_t>(count - n), __ATOMIC_RELAXED);
@@ -206,21 +210,21 @@ struct MicRing {
 	// so the first IO period starts at low latency without underflowing. Must run before the consumer IO thread starts.
 	uint32_t flushForStart(uint32_t keepFrames) {
 		const uint32_t keep = keepFrames < Cap ? keepFrames : (Cap - 1u);
-		const uint32_t w = __atomic_load_n(&wr, __ATOMIC_ACQUIRE);
-		const uint32_t r = __atomic_load_n(&rd, __ATOMIC_RELAXED);
+		const uint32_t w = static_cast<uint32_t>(cursor.snapshot());
+		const uint32_t r = __atomic_load_n(&cursor.read, __ATOMIC_RELAXED);
 		const uint32_t avail = w - r;
 		__atomic_store_n(&peak, 0u, __ATOMIC_RELAXED);
 		if (avail <= keep) return 0u;
 		const uint32_t discard = avail - keep;
-		__atomic_store_n(&rd, w - keep, __ATOMIC_RELEASE);
+		__atomic_store_n(&cursor.read, w - keep, __ATOMIC_RELEASE);
 		__atomic_fetch_add(&flushed, static_cast<uint64_t>(discard), __ATOMIC_RELAXED);
 		return discard;
 	}
 
 	uint32_t pop(int16_t *dst, uint32_t count) {
 		if (!dst || !count) return 0u;
-		const uint32_t w = __atomic_load_n(&wr, __ATOMIC_ACQUIRE);
-		const uint32_t r = __atomic_load_n(&rd, __ATOMIC_RELAXED);
+		const uint32_t w = static_cast<uint32_t>(cursor.snapshot());
+		const uint32_t r = __atomic_load_n(&cursor.read, __ATOMIC_RELAXED);
 		const uint32_t avail = w - r;
 		const uint32_t take = avail < count ? avail : count;
 		for (uint32_t i = 0u; i < take; ++i) {
@@ -229,15 +233,15 @@ struct MicRing {
 		for (uint32_t i = take; i < count; ++i) {
 			dst[i] = 0;
 		}
-		__atomic_store_n(&rd, r + take, __ATOMIC_RELEASE);
+		__atomic_store_n(&cursor.read, r + take, __ATOMIC_RELEASE);
 		__atomic_fetch_add(&popped, static_cast<uint64_t>(take), __ATOMIC_RELAXED);
 		return take;
 	}
 
 	uint32_t available() const {
-		const uint32_t w = __atomic_load_n(&wr, __ATOMIC_ACQUIRE);
-		const uint32_t r = __atomic_load_n(&rd, __ATOMIC_ACQUIRE);
-		return w - r;
+		const uint32_t w = static_cast<uint32_t>(cursor.snapshot());
+		const uint32_t r = __atomic_load_n(&cursor.read, __ATOMIC_ACQUIRE);
+		return w - r <= Cap ? w - r : 0u;
 	}
 };
 }  // namespace iceaud

@@ -145,6 +145,12 @@ struct HbpTrackSlot {
     uint8_t         minor01Mm;
     uint16_t        areaTaxels;
     uint16_t        aspectQ8;
+    uint32_t        weakStartMs;
+    uint8_t         weakSamples;
+    bool            tailReleased;
+    bool            strongStart;
+    uint32_t        sampleMs;
+    bool            bridged;
     uint32_t        downMs;
     TouchOneEuroSlot oneEuro;
 };
@@ -878,6 +884,36 @@ inline void processHbpFrame(
     // 2. Segment watershed blobs & fit 2nd-moment ellipses
     hbpSegmentBlobs(st, posDelta, rows, cols);
 
+    // One weak frame in a confirmed single-finger stroke. Never invent a
+    // new contact or hold across an empty surface or a second weak frame.
+    if (!st.blobCount && !st.deferredTapActive && rows == 32 && cols == 48) {
+        HbpTrackSlot *only = nullptr;
+        for (auto &slot : st.slots) {
+            if (!slot.active) continue;
+            if (only) { only = nullptr; break; }
+            only = &slot;
+        }
+        if (only && only->role == kRoleFinger && only->hidSlot >= 0 &&
+            !only->everPalm && !only->everCancelled && !only->bridged &&
+            only->ageFrames >= 3 && nowMs - only->sampleMs <= 16u &&
+            only->lastR > 0 && only->lastR < 31 && only->lastC > 0 && only->lastC < 47) {
+            auto &sl = *only;
+            const int k = sl.lastR * 48 + sl.lastC;
+            const int t = st.cfg.thresh;
+            if (t >= 60 && posDelta[k] >= t / 2 &&
+                (posDelta[k-1] >= t/3 || posDelta[k+1] >= t/3 ||
+                 posDelta[k-48] >= t/3 || posDelta[k+48] >= t/3)) {
+                sl.bridged = true;
+                out.count = 1; out.ids[0] = sl.hidSlot;
+                out.xs[0] = sl.smoothX; out.ys[0] = sl.smoothY;
+                out.widths01Mm[0] = sl.minor01Mm; out.heights01Mm[0] = sl.major01Mm;
+                out.rawRs[0] = sl.lastR; out.rawCs[0] = sl.lastC;
+                out.strengths[0] = out.maxValidPeak = posDelta[k];
+                return;
+            }
+        }
+    }
+
     // 3. Global minimum-cost velocity-predicted tracking
     hbpMatchGlobal(st);
 
@@ -945,7 +981,13 @@ inline void processHbpFrame(
         if (bIdx < 0) continue;
         HbpTrackSlot &sl = st.slots[s];
         const HbpBlob &bl = st.blobs[static_cast<uint32_t>(bIdx)];
-        const bool isNew = !sl.active;
+        // A fresh, high-SNR tap can arrive before the residual signal clears.
+        if (sl.tailReleased && (bl.isPalm || sl.everPalm || sl.everCancelled ||
+                                bl.peakVal < highSnrThresh)) {
+            if (bl.isPalm) sl.everPalm = true;
+            continue;
+        }
+        const bool isNew = !sl.active || sl.tailReleased;
         int32_t lx = 0, ly = 0, logMaxX = kPanelMaxX, logMaxY = kPanelMaxY;
         hbpPhysToLogical(bl.px, bl.py, st.cfg.displayRotation, lx, ly, logMaxX, logMaxY);
 
@@ -962,7 +1004,35 @@ inline void processHbpFrame(
             sl.smoothX = bl.px;
             sl.smoothY = bl.py;
         }
+        const int32_t threshold = st.cfg.thresh;
+        if (nowMs - sl.downMs < 48u && bl.peakVal >= highSnrThresh)
+            sl.strongStart = true;
+        // Only consider an early, stationary fade. Count weak samples,
+        // allowing isolated small rebounds but never a sustained recovery.
+        const int32_t dx = lx - sl.downLogX, dy = ly - sl.downLogY;
+        const int32_t travel = (dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy);
+        if (isNew || sl.role != kRoleFinger || sl.hidSlot < 0 || bl.isPalm ||
+            st.blobCount != 1 || sl.maxLogTravel >= 16 || travel >= 16 ||
+            bl.peakVal > threshold + threshold / 10 ||
+            (bl.peakVal >= threshold && sl.lastPeak >= threshold)) {
+            sl.weakSamples = 0;
+        } else if (bl.peakVal < threshold) {
+            if (!sl.weakSamples && nowMs - sl.downMs < (sl.strongStart ? 240u : 160u)) {
+                sl.weakStartMs = nowMs;
+                sl.weakSamples = 1;
+            } else if (sl.weakSamples) {
+                if (sl.weakSamples < 3) ++sl.weakSamples;
+                if (sl.weakSamples >= 3 && nowMs - sl.weakStartMs >= 56u) {
+                    sl.hidSlot = -1;
+                    sl.tailReleased = true;
+                    continue;
+                }
+            }
+        }
+        if(sl.everCancelled && sl.role==kRoleFinger && sl.hidSlot<0)continue;
         sl.ageFrames++;
+        sl.sampleMs = nowMs;
+        sl.bridged = false;
 
         // Z-instability damping during rapid touch-down / lift-off prevents tip-roll centroid drift
         // (mirrors Apple InstabilityFilter::computeZSignalInstability: caps alpha directly so
@@ -1010,7 +1080,7 @@ inline void processHbpFrame(
         // Low-SNR debounce: high-SNR single peak OR integrated multi-taxel finger (handles a
         // real fingertip centered cleanly on the gap between 4 taxels where single-taxel peak
         // dips ~30% while total integrated energy sumW stays high!) passes on frame 1 (0 delay).
-        const bool clearMultiTaxelFinger = (bl.peakVal >= (st.cfg.thresh * 115) / 100) &&
+        const bool clearMultiTaxelFinger = (bl.peakVal >= (st.cfg.thresh * 110) / 100) &&
                                            (bl.areaTaxels >= 3u) &&
                                            (bl.sumW >= st.cfg.thresh * 4);
         if (bl.peakVal >= highSnrThresh || clearMultiTaxelFinger) {

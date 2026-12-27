@@ -27,6 +27,7 @@ extern "C" int  opd2515_vfs_fw_read(void *handle, uint64_t offset, void *to, siz
 extern "C" void opd2515_vfs_fw_close(void *handle);
 extern "C" void opd2515_dpu_als_backlight_pct(int pct);
 extern "C" int  opd2515_dpu_get_backlight_pct(void);
+extern "C" int opd2515_dpu_applied_pct(void);
 extern "C" void opd2515_buttons_set_screen_off(int off, const char *reason);
 extern "C" int  opd2515_buttons_is_screen_off(void);
 
@@ -339,13 +340,13 @@ static void processAlsReading(int32_t rawMilliLux, uint64_t tMs, const char *src
         gSns->alsState.lastRawMilliLux = rawMilliLux;
         return;
     }
-    const uint32_t livePct = static_cast<uint32_t>(opd2515_dpu_get_backlight_pct());
-    uint32_t nextPct = 0u;
-    if (opd2515_aux::autoBrightnessUpdate(gSns->alsState, rawMilliLux, livePct, tMs, &nextPct)) {
-        opd2515_dpu_als_backlight_pct(static_cast<int>(nextPct));
-        sm8845_usbcon_printf("[sns] ALS(%s): raw=%d comp=%d mlux -> bl=%u%% (target=%u%%)\r\n",
-                             srcTag, rawMilliLux, gSns->alsState.compMilliLux, nextPct, gSns->alsState.targetPct);
-    }
+    auto &st = gSns->alsState;
+    const auto applied = static_cast<uint32_t>(opd2515_dpu_applied_pct());
+    const auto live = static_cast<uint32_t>(opd2515_dpu_get_backlight_pct());
+    if (!opd2515_aux::autoRampTarget(st, rawMilliLux, applied, live, tMs)) return;
+    opd2515_dpu_als_backlight_pct(static_cast<int>(st.targetPct));
+    st.currentPct = static_cast<uint32_t>(opd2515_dpu_get_backlight_pct());
+    if (st.currentPct == st.targetPct) ++st.updates;
 }
 
 __attribute__((noinline))

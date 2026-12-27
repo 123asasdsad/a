@@ -726,6 +726,30 @@ int ar_parse(const uint8_t *in, uint32_t length, ArAnswer *a)
     a->opcode = p.opcode; a->token = p.token; a->src_port = p.src_port;
     const uint8_t *d = p.payload;
     switch (p.opcode) {
+    case AR_OP_MODULE_EVENT: {
+        // Module events are asynchronous. Never use one to complete a command.
+        if (p.src_domain != GPR_DOMAIN_ADSP || p.dst_domain != GPR_DOMAIN_APPS ||
+            p.payload_bytes < 8 || le32(d + 4) != p.payload_bytes - 8) return ArBad;
+        if (le32(d) != AR_EVENT_DETECTION_INFO) return ArModuleEvent;
+        if (p.payload_bytes < 12) return ArBad;
+        const uint32_t header = le32(d + 8);
+        a->status = header & 0xffffu;
+        uint32_t remaining = header >> 16;
+        if (a->status > 1 || remaining != p.payload_bytes - 12) return ArBad;
+        // Only validate framing. Do not retain audio, model IDs or scores.
+        const uint8_t *field = d + 12;
+        while (remaining) {
+            if (remaining < 8) return ArBad;
+            const uint32_t bytes = le32(field + 4);
+            if (bytes > remaining - 8) return ArBad;
+            // Keyword position is two 64-bit times, detection timestamp is one.
+            const uint32_t key = le32(field);
+            if ((key == 0x2001u && bytes != 16) || (key == 0x2002u && bytes != 8)) return ArBad;
+            remaining -= 8 + bytes;
+            field += 8 + bytes;
+        }
+        return ArDetectionReport;
+    }
     case GPR_OP_BASIC_RESULT:
         if (p.payload_bytes < 8) return ArBad;
         a->result_opcode = le32(d); a->status = le32(d + 4);
@@ -759,4 +783,58 @@ int ar_parse(const uint8_t *in, uint32_t length, ArAnswer *a)
     default:
         return ArUnknown;
     }
+}
+
+// APM_CMD_REGISTER_MODULE_EVENTS targets the opened module, not the manager.
+// The event carries the registration token, not a later command's token.
+void ar_detector_reset(ArDetectorBinding *b)
+{
+    if (b) *b = (ArDetectorBinding){0, 0, 0, 0, ArDetached};
+}
+
+uint32_t ar_detector_request(ArDetectorBinding *b, uint8_t *out, uint32_t capacity,
+                             uint32_t port, uint32_t module, uint32_t token, int enable)
+{
+    if (!b || !out || !port || !token || !module || module == AR_APM_IID) return 0;
+    if (enable) {
+        if (b->state != ArDetached) return 0;
+    } else if (b->state != ArRegistered || b->port != port || b->module != module ||
+               b->registration == token) return 0;
+    W w;
+    begin(&w, out, capacity, port, module, token, AR_OP_REGISTER_EVENTS);
+    cmd_header(&w, 24);
+    put32(&w, module); put32(&w, AR_EVENT_DETECTION_INFO); put32(&w, enable ? 1u : 0u);
+    put32(&w, 0); put32(&w, 0); put32(&w, 0);
+    const uint32_t size = finish(&w);
+    if (size) {
+        b->port = port; b->module = module; b->pending = token;
+        b->state = enable ? ArRegistering : ArDeregistering;
+    }
+    return size;
+}
+
+int ar_detector_receive(ArDetectorBinding *b, const uint8_t *in, uint32_t length)
+{
+    GprPacket p;
+    if (!b || b->state == ArDetached || !in || length > GPR_MAX_PACKET ||
+        gpr_decode(in, length, &p) != GprOk || p.size != length ||
+        p.src_domain != GPR_DOMAIN_ADSP || p.dst_domain != GPR_DOMAIN_APPS ||
+        p.src_port != b->module || p.dst_port != b->port) return ArIgnored;
+    ArAnswer a;
+    const int kind = ar_parse(in, length, &a);
+    if (b->state == ArRegistered) {
+        return kind == ArDetectionReport && a.token == b->registration && !a.status &&
+               p.payload_bytes > 12 ? ArReport : ArIgnored;
+    }
+    if (kind != ArBasicResult || a.result_opcode != AR_OP_REGISTER_EVENTS ||
+        a.token != b->pending) return ArIgnored;
+    if (b->state == ArRegistering) {
+        if (a.status) { ar_detector_reset(b); return ArRejected; }
+        b->registration = b->pending;
+    } else if (b->state == ArDeregistering) {
+        if (!a.status) { ar_detector_reset(b); return ArConfirmed; }
+    } else return ArIgnored;
+    b->pending = 0;
+    b->state = ArRegistered;
+    return a.status ? ArRejected : ArConfirmed;
 }

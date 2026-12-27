@@ -779,6 +779,7 @@ final class OPDPrecisionLongPressAssist {
     private var downMonitor: Any?
     private var dragMonitor: Any?
     private var upMonitor: Any?
+    private var holdGeneration: UInt64 = 0
     private var holdWork: DispatchWorkItem?
     private var downPt: NSPoint = .zero
     private var active: Bool = false
@@ -820,8 +821,10 @@ final class OPDPrecisionLongPressAssist {
         if shouldIgnoreScreenPoint?(pt) == true { return }
         downPt = pt
         active = true
+        let generation = holdGeneration
         let work = DispatchWorkItem { [weak self] in
             Task { @MainActor [weak self] in
+                guard self?.holdGeneration == generation else { return }
                 self?.fireLongPressRightClick()
             }
         }
@@ -838,6 +841,7 @@ final class OPDPrecisionLongPressAssist {
     }
 
     private func cancelHold() {
+        holdGeneration &+= 1
         active = false
         holdWork?.cancel()
         holdWork = nil
@@ -848,7 +852,9 @@ final class OPDPrecisionLongPressAssist {
         active = false
         holdWork = nil
         let pt = NSEvent.mouseLocation
-        guard hypot(pt.x - downPt.x, pt.y - downPt.y) <= 8.0 else { return }
+        guard isEnabled, bridge?.mode == 1, NSEvent.pressedMouseButtons & 1 != 0,
+              shouldIgnoreScreenPoint?(pt) != true,
+              hypot(pt.x - downPt.x, pt.y - downPt.y) <= 8.0 else { return }
         guard let scr = NSScreen.main ?? NSScreen.screens.first else { return }
         // Convert AppKit bottom-left screen point to CGEvent top-left display point
         let cgPt = CGPoint(x: pt.x, y: scr.frame.maxY - pt.y)
@@ -1080,6 +1086,22 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     private static let prefKeyLongPress   = "TouchPrecisionLongPressRightClick"
 
     @Published private(set) var isVisible: Bool = false
+    @Published var keyboardPercent: Double = 100 {
+        didSet {
+            guard oldValue != keyboardPercent else { return }
+            UserDefaults.standard.set(keyboardPercent, forKey: "KbdSizePercent")
+            if isVisible {
+                relayoutPanel(animated: false)
+                sendIMEKeyboardState()
+            }
+        }
+    }
+    private var keyboardScale: CGFloat { CGFloat(keyboardPercent / 100) }
+    private func floatingSize(_ vf: NSRect) -> NSSize {
+        let base = OPDKeyboardGeometry.floatingSize(in: vf)
+        return NSSize(width: min(round(base.width * keyboardScale), max(1, vf.width - 16)),
+                      height: min(round(base.height * keyboardScale), max(1, vf.height - 16)))
+    }
     @Published var presentationMode: OPDKeyboardPresentationMode = .docked {
         didSet {
             guard oldValue != presentationMode else { return }
@@ -1624,6 +1646,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
     private func loadPreferences() {
         let ud = UserDefaults.standard
+        if let saved = ud.object(forKey: "KbdSizePercent") as? Double, saved.isFinite {
+            keyboardPercent = min(130, max(85, saved))
+        }
         if ud.object(forKey: Self.prefKeyTheme) != nil {
             themeMode = OPDKeyboardThemeMode(rawValue: ud.integer(forKey: Self.prefKeyTheme)) ?? .system
         }
@@ -1885,7 +1910,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         // without moving or resizing the active application window.
         if presentationMode == .floating && !ff.isEmpty &&
             (floatingOrigin == nil || panel.frame.intersects(ff.insetBy(dx: -16, dy: -16))) {
-            let floatSize = OPDKeyboardGeometry.floatingSize(in: vf)
+            let floatSize = floatingSize(vf)
             floatingOrigin = OPDViewportAvoidancePlanner.planFloatingOrigin(
                 focusedFrame: ff,
                 floatingSize: floatSize,
@@ -2082,17 +2107,17 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         let vf = scr?.visibleFrame ?? sf
 
         if presentationMode == .floating {
-            let size = OPDKeyboardGeometry.floatingSize(in: vf)
+            let size = floatingSize(vf)
             let origin = floatingOrigin ?? CGPoint(x: vf.maxX - size.width, y: vf.minY + 40)
             let frame = OPDKeyboardGeometry.floatingFrame(CGRect(origin: origin, size: size), in: vf, snap: true)
             floatingOrigin = frame.origin
             return frame
         } else if presentationMode == .split {
             return CGRect(x: sf.minX, y: sf.minY + 4, width: sf.width,
-                          height: min(344, sf.height * 0.40).rounded())
+                          height: min(344 * keyboardScale, sf.height * 0.40 * keyboardScale).rounded())
         } else {
             return CGRect(x: sf.minX, y: sf.minY, width: sf.width,
-                          height: OPDKeyboardGeometry.dockedHeight(in: sf).rounded())
+                          height: min(OPDKeyboardGeometry.dockedHeight(in: sf) * keyboardScale, sf.height * 0.52).rounded())
         }
     }
 
@@ -2374,7 +2399,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         let sf = screen.frame
         let vf = screen.visibleFrame
         let dock = CGRect(x: sf.minX, y: sf.minY, width: sf.width,
-                          height: OPDKeyboardGeometry.dockedHeight(in: sf).rounded())
+                          height: min(OPDKeyboardGeometry.dockedHeight(in: sf) * keyboardScale, sf.height * 0.52).rounded())
         if pinch == nil {
             guard !cancelled, floating ? scale > 1 : scale < 1 else { return }
             finishTransition()
@@ -2384,7 +2409,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             containerView.setFrameOrigin(CGPoint(x: source.minX - sf.minX, y: source.minY - sf.minY))
         }
         guard var state = pinch else { return }
-        let size = OPDKeyboardGeometry.floatingSize(in: vf)
+        let size = floatingSize(vf)
         let proposed = CGRect(x: center.x - size.width / 2, y: center.y - size.height / 2,
                               width: size.width, height: size.height)
         let small = OPDKeyboardGeometry.floatingFrame(proposed, in: vf, snap: ended)

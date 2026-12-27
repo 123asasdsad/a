@@ -538,20 +538,10 @@ final class OPDFocusMonitor {
             cancelSecureChecks()
             if kbd.silenceOnExternalKeyboard && (bridge?.hasExternalHardwareKeyboard ?? false) { return }
             guard !kbd.isVisible else { return }
-            openedBySecureInput = true
-            let now = CACurrentMediaTime()
-            let ctx = OPDFocusPerfContext(
-                trigger: trigger,
-                pid: 0,
-                role: "SecureEventInput",
-                tTapDown: lastTapDownTime,
-                tEventStart: now,
-                tAxFetchMs: 0.0,
-                tEditableMs: 0.0,
-                inputContextKind: .password
-            )
-            lastAutoShowTime = now
-            kbd.show(animated: true, perfContext: ctx)
+            // Secure input is also used by terminals without a password field.
+            if AXIsProcessTrusted(), CACurrentMediaTime() - lastTapDownTime < 0.65 {
+                evaluateSystemFocusedElementAsync(trigger: trigger, allowHide: false, clickLoc: lastTapScreenLoc)
+            }
         } else if prev && !nowSecure && openedBySecureInput {
             openedBySecureInput = false
             if let kbd = keyboard, kbd.isVisible && currentFocusedHash == 0 {
@@ -683,6 +673,11 @@ final class OPDFocusMonitor {
             pendingDoubleTapUpCheck = false
             return
         }
+        mouseDownCheckWork?.cancel()
+        pendingDoubleTapUpCheck = false
+        tapFollowupWork?.cancel()
+        cancelDoubleTapBurst()
+        evalGeneration &+= 1
         lastTapDownTime = timestamp
         lastTapScreenLoc = loc
         if suppressedElementHash != 0 {
@@ -725,6 +720,7 @@ final class OPDFocusMonitor {
     }
 
     private func cancelDoubleTapBurst() {
+        doubleTapGeneration &+= 1
         doubleTapUpWork?.cancel()
         doubleTapUpWork = nil
         for w in doubleTapBurstWorks { w.cancel() }
@@ -767,12 +763,12 @@ final class OPDFocusMonitor {
 
     private func handleLocalOwnWindowDoubleTap(at clickLoc: NSPoint, window: NSWindow, isFollowup: Bool) {
         guard let kbd = keyboard, kbd.doubleTapToShowEnabled, !kbd.isVisible else { return }
-        guard let textView = window.firstResponder as? NSTextView else {
+        guard let textView = window.firstResponder as? NSTextView, textView.isEditable else {
             return
         }
         let rectInWin = textView.convert(textView.bounds, to: nil)
         let rectOnScreen = window.convertToScreen(rectInWin)
-        guard opdPointMatchesFocusedInput(clickPoint: clickLoc, focusedFrame: rectOnScreen, tolerance: 48.0) else {
+        guard opdPointMatchesFocusedInput(clickPoint: clickLoc, focusedFrame: rectOnScreen, tolerance: 5.0) else {
             return
         }
         pendingDoubleTapUpCheck = false
@@ -813,23 +809,8 @@ final class OPDFocusMonitor {
             pendingDoubleTapUpCheck = false
             return
         }
-        if IsSecureEventInputEnabled() {
-            pendingDoubleTapUpCheck = false
-            openedBySecureInput = false
-            let now = CACurrentMediaTime()
-            let ctx = OPDFocusPerfContext(
-                trigger: isFollowup ? "doubleTap_secure_up" : "doubleTap_secure",
-                pid: 0,
-                role: "SecureEventInput",
-                tTapDown: lastTapDownTime,
-                tEventStart: now,
-                tAxFetchMs: 0.0,
-                tEditableMs: 0.0
-            )
-            lastAutoShowTime = now
-            kbd.show(animated: true, perfContext: ctx)
-            return
-        }
+        // Secure input may be active application-wide, even outside a field.
+        // Require the same editable hit and focus checks as any other double tap.
         let selfPid = ProcessInfo.processInfo.processIdentifier
         if let ownWin = ownWindowContaining(clickLoc) {
             handleLocalOwnWindowDoubleTap(at: clickLoc, window: ownWin, isFollowup: isFollowup)
@@ -890,7 +871,7 @@ final class OPDFocusMonitor {
                 let focusedAppKit: NSRect = (!res.focusedFrameTopLeft.isEmpty && primaryMaxY > 0)
                     ? opdQuartzToAppKitRect(res.focusedFrameTopLeft, primaryScreenMaxY: primaryMaxY)
                     : .zero
-                return opdPointMatchesFocusedInput(clickPoint: clickLoc, focusedFrame: focusedAppKit, tolerance: 40.0)
+                return opdPointMatchesFocusedInput(clickPoint: clickLoc, focusedFrame: focusedAppKit, tolerance: 5.0)
             }()
 
             // Fallback: when switching focus between fields or apps (e.g. WebKit/Electron/Notes/
@@ -910,7 +891,7 @@ final class OPDFocusMonitor {
                         if allowSelfPid || hPid != selfPid {
                             let hRes = Self.inspectElementOffMain(el, pid: hPid, tAxMs: tAxMs, timeout: axTimeout)
                             if depth == 0 { hitRoleForLog = hRes.role }
-                            if hRes.editable {
+                            if hRes.editable && Self.copyBoolAttrStatic(el, attr: kAXFocusedAttribute) == true {
                                 res = hRes
                                 matchedByHitTest = true
                                 break
@@ -967,7 +948,7 @@ final class OPDFocusMonitor {
                 let focusedAppKit: NSRect = (!res.focusedFrameTopLeft.isEmpty && primaryMaxY > 0)
                     ? opdQuartzToAppKitRect(res.focusedFrameTopLeft, primaryScreenMaxY: primaryMaxY)
                     : .zero
-                let inRect = matchedByHitTest || opdPointMatchesFocusedInput(clickPoint: clickLoc, focusedFrame: focusedAppKit, tolerance: 40.0)
+                let inRect = matchedByHitTest || !focusedAppKit.isEmpty && opdPointMatchesFocusedInput(clickPoint: clickLoc, focusedFrame: focusedAppKit, tolerance: 5.0)
                 guard inRect else {
                     // Do NOT clear pendingDoubleTapUpCheck on the initial mouseDown probe:
                     // AXFocusedUIElement may still point to the previous field until mouseUp!
@@ -1031,15 +1012,15 @@ final class OPDFocusMonitor {
         }
     }
 
-    private func scheduleShortFollowupCheck() {
+    private func scheduleShortFollowupCheck(at point: NSPoint? = nil, late: Bool = false) {
         tapFollowupWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, let kbd = self.keyboard, kbd.autoPopupEnabled, !kbd.isVisible else { return }
             guard AXIsProcessTrusted() else { return }
-            self.evaluateSystemFocusedElementAsync(trigger: "followup", allowHide: false)
+            self.evaluateSystemFocusedElementAsync(trigger: late ? "lateFollowup" : "followup", allowHide: false, clickLoc: point)
         }
         tapFollowupWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.022, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + (late ? 0.085 : 0.022), execute: work)
     }
 
     private func evaluateSystemFocusedElementAsync(trigger: String, allowHide: Bool, scheduleFollowupIfMiss: Bool = false, clickLoc: NSPoint? = nil) {
@@ -1083,7 +1064,13 @@ final class OPDFocusMonitor {
             var res = Self.inspectElementOffMain(targetElem, pid: elemPid, tAxMs: tAxMs, timeout: axTimeout)
             // Fallback hit-test under clickLoc for non-activating overlays (e.g. Spotlight, XPC sheets)
             // whose focused element is not exposed via the previous app's activePID.
-            if !res.editable, let pt = clickLoc, primaryMaxY > 0 {
+            // Focus may still belong to the previous field while the new click settles.
+            var stale = false
+            if let pt = clickLoc, primaryMaxY > 0, res.editable, !res.focusedFrameTopLeft.isEmpty {
+                let q = CGPoint(x: pt.x, y: primaryMaxY - pt.y)
+                stale = !res.focusedFrameTopLeft.insetBy(dx: -12, dy: -12).contains(q)
+            }
+            if !res.editable || stale, let pt = clickLoc, primaryMaxY > 0 {
                 let qx = Float(pt.x)
                 let qy = Float(primaryMaxY - pt.y)
                 var hitRef: AXUIElement?
@@ -1095,7 +1082,8 @@ final class OPDFocusMonitor {
                         AXUIElementGetPid(el, &hPid)
                         if hPid != selfPid {
                             let hRes = Self.inspectElementOffMain(el, pid: hPid, tAxMs: tAxMs, timeout: axTimeout)
-                            if hRes.editable {
+                            if hRes.editable && Self.copyBoolAttrStatic(el, attr: kAXFocusedAttribute) == true {
+                                stale = false
                                 res = hRes
                                 break
                             }
@@ -1112,9 +1100,11 @@ final class OPDFocusMonitor {
             }
             Task { @MainActor [weak self] in
                 guard let self, self.evalGeneration == gen else { return }
-                let found = self.applyInspectionResult(res, trigger: trigger, tStart: t0, allowHide: allowHide)
+                let found = !stale && self.applyInspectionResult(res, trigger: trigger, tStart: t0, allowHide: allowHide)
                 if scheduleFollowupIfMiss && !found && self.keyboard?.isVisible == false {
-                    self.scheduleShortFollowupCheck()
+                    self.scheduleShortFollowupCheck(at: clickLoc)
+                } else if !found && trigger == "followup" && clickLoc != nil && self.keyboard?.isVisible == false {
+                    self.scheduleShortFollowupCheck(at: clickLoc, late: true)
                 }
             }
         }
@@ -1176,6 +1166,13 @@ final class OPDFocusMonitor {
         }
 
         if res.editable {
+            // An app switch or focus restoration alone isn't a request to type.
+            if !kbd.isVisible {
+                guard let tap = lastTapScreenLoc, CACurrentMediaTime() - lastTapDownTime < 0.65,
+                      let screen = NSScreen.screens.first, !res.focusedFrameTopLeft.isEmpty,
+                      res.focusedFrameTopLeft.insetBy(dx: -5, dy: -5)
+                        .contains(CGPoint(x: tap.x, y: screen.frame.maxY - tap.y)) else { return false }
+            }
             // Never pop the Aqua-session virtual keyboard over macOS's native LockScreen
             // (whether staying on Native Aqua LockScreen or switching to OPDUnlock).
             if isSessionScreenLocked() {
@@ -1196,7 +1193,7 @@ final class OPDFocusMonitor {
                     suppressedElementHash = 0
                 }
                 currentFocusedHash = res.elemHash
-                onFocusedElementChanged?(res.inputContextKind)
+                onFocusedElementChanged?(IsSecureEventInputEnabled() ? .password : res.inputContextKind)
             }
             if suppressedElementHash == res.elemHash {
                 return true
@@ -1308,6 +1305,17 @@ final class OPDFocusMonitor {
             }
         }
 
+        if isEditable {
+            let explicit = copyBoolAttrStatic(element, attr: "AXEditable")
+            if explicit == false || copyBoolAttrStatic(element, attr: kAXFocusedAttribute) == false {
+                isEditable = false
+            } else if explicit == nil && (role == "AXTextArea" || role == "AXTextView" || role == "AXComboBox" || role == "AXTextField") && subrole != "AXSecureTextField" {
+                var writable = DarwinBoolean(false)
+                if AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &writable) == .success && !writable.boolValue {
+                    isEditable = false
+                }
+            }
+        }
         var frameTopLeft = CGRect.zero
         var kind: OPDInputContextKind = .normal
         if isEditable {

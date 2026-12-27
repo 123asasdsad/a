@@ -1795,6 +1795,7 @@ OpdGlinkHandle *gGprChan = nullptr;
 GprSpfProbe gSpfProbe = {};
 bool gGprUp = false;
 volatile uint32_t gArRxSeq = 0;
+uint32_t gArOtherEvents = 0, gArDetectorReports = 0, gArMalformedEvents = 0;
 ArAnswer gArLastAns = {};
 opd2515_tfa9866_cnt::GprSyncReplyRing gArReplyRing = {};
 
@@ -1987,6 +1988,12 @@ ArReadDoneCb volatile gArReadDoneCb = nullptr;
 void gprRecvCb(void *, const uint8_t *data, uint32_t len) {
     ArAnswer ans = {};
     int ak = ar_parse(data, len, &ans);
+    if (ans.opcode == AR_OP_MODULE_EVENT) {
+        uint32_t *counter = ak == ArDetectionReport ? &gArDetectorReports :
+                            ak == ArModuleEvent ? &gArOtherEvents : &gArMalformedEvents;
+        __atomic_fetch_add(counter, 1u, __ATOMIC_RELAXED);
+        return;
+    }
     if (ak == ArWriteDone) {
         uint32_t slot = ans.token & 0xffu;
         if (slot >= kDpAudioSlot0 && slot < kDpAudioSlot0 + kDpAudioSlots) {
@@ -5004,6 +5011,13 @@ int cmdRproc(const char *line) {
     }
     const char *arg = line + 5;
     while (*arg == ' ' || *arg == '\t') arg++;
+    if (strcmp(arg, "audioevents") == 0) {
+        sm8845_usbcon_printf("[rproc] AudioReach detector reports=%u other events=%u malformed events=%u\r\n",
+            __atomic_load_n(&gArDetectorReports, __ATOMIC_RELAXED),
+            __atomic_load_n(&gArOtherEvents, __ATOMIC_RELAXED),
+            __atomic_load_n(&gArMalformedEvents, __ATOMIC_RELAXED));
+        return 1;
+    }
     uint32_t cmd = kCmdSurvey;
     if (!arg[0] || strcmp(arg, "survey") == 0) {
         cmd = kCmdSurvey;

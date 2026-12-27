@@ -22,6 +22,7 @@
 
 static void testMicRingStaleBacklogFlushAndDropAccounting() {
     iceaud::MicRing<16384u> ring{};
+    ring.cursor.open();
     int16_t chunk[512];
 
     // Simulate continuous background capture while no HAL client is reading:
@@ -66,23 +67,24 @@ static void testMicRingStaleBacklogFlushAndDropAccounting() {
 
 static void testMicRingUint32WraparoundAndInt16MinPeak() {
     iceaud::MicRing<64u> ring{};
+    ring.cursor.open();
     // Place wr/rd right before uint32_t wraparound boundary
-    ring.wr = 0xffffffe0u;
-    ring.rd = 0xffffffe0u;
+    ring.cursor.published = opd_mic::Cursor::generation | 0xffffffe0u;
+    ring.cursor.read = 0xffffffe0u;
 
     int16_t src[48];
     for (uint32_t i = 0; i < 48u; ++i) {
         src[i] = (i == 10u) ? static_cast<int16_t>(-32768) : static_cast<int16_t>(i + 1);
     }
     CHECK(ring.push(src, 48u) == 48u);
-    CHECK(ring.wr == 0x00000010u);
+    CHECK(static_cast<uint32_t>(ring.cursor.snapshot()) == 0x00000010u);
     CHECK(ring.available() == 48u);
     CHECK(ring.dropped == 0u);
     CHECK(ring.peak == 32768u);
 
     // Flush keeping 16 samples across wraparound boundary
     CHECK(ring.flushForStart(16u) == 32u);
-    CHECK(ring.rd == 0x00000000u);
+    CHECK(ring.cursor.read == 0x00000000u);
     CHECK(ring.available() == 16u);
 
     int16_t dst[16];
