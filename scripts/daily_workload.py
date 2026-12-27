@@ -428,14 +428,24 @@ class StreamCollector:
                     if in_tick and cur_sec is not None:
                         sections[cur_sec].append(line)
             if not self._stop_ev.is_set():
+                self.error = "collector stream ended unexpectedly"
                 try:
                     rc = proc.wait(timeout=2.0)
                 except subprocess.TimeoutExpired:
-                    rc = None
+                    try:
+                        proc.kill()
+                        rc = proc.wait(timeout=1.0)
+                    except Exception:
+                        rc = None
                 err_tail = ""
                 if proc.stderr is not None:
                     try:
-                        err_tail = proc.stderr.read().strip()[-200:]
+                        import select as _select
+                        fd = proc.stderr.fileno()
+                        rdy, _, _ = _select.select([fd], [], [], 0.2)
+                        if rdy:
+                            raw_err = os.read(fd, 4096)
+                            err_tail = raw_err.decode("utf-8", errors="replace").strip()[-200:]
                     except Exception:
                         pass
                 self.error = f"collector stream ended unexpectedly (rc={rc})" + (f": {err_tail}" if err_tail else "")
@@ -2513,7 +2523,7 @@ def _apply_variant_cmd(
         ) as pad:
             resp = str(pad.serial_exec(scmd, None, timeout=6.0) or "")
             if not resp.strip() or re.search(
-                r"(?:REFUSED|ERR:|unknown\s+(?:subcommand|command)|usage:|invalid|\bset\s+failed\b|\bfailed:|\]\s*busy\b|\bbusy\s*$)",
+                r"(?:REFUSED|ERR:|unknown\s+(?:subcommand|command)|usage:|invalid|\bset\s+failed\b|\bfailed:|\]\s*busy\b|\bworker\s+busy\b|\bbusy\s*$|\bok=0\b)",
                 resp,
                 re.I,
             ):

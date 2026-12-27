@@ -1657,7 +1657,7 @@ class DailyWorkloadTests(unittest.TestCase):
                 return p.returncode, p.stdout, p.stderr
             ctx.ssh = _local_sh  # type: ignore[method-assign]
             mgr = dw_mod.BackgroundWorkloadManager(ctx, scope="reap_test", default_ttl_s=60)
-            mgr.start([{"type": "shell", "cmd": f"sleep 60 & echo $! > {child_pid_file}; wait"}])
+            mgr.start([{"type": "shell", "cmd": f"sleep 60 & echo $! > {child_pid_file}"}])
             # Wait briefly for nested sleep child to write its PID
             for _ in range(30):
                 if child_pid_file.is_file() and child_pid_file.read_text().strip():
@@ -1697,6 +1697,28 @@ class DailyWorkloadTests(unittest.TestCase):
             self.assertIsNotNone(sc.error)
             self.assertIn("255", str(sc.error))
 
+            # 2b. O2 residual Red->Green: stdout closes while process stays alive holding stderr -> bounded kill + sc.error set!
+            hang_ssh = Path(td) / "hang_ssh.sh"
+            hang_ssh.write_text(
+                "#!/bin/sh\n"
+                "cat >/dev/null\n"
+                "echo '@@TICK_BEGIN'\n"
+                "echo '@@TICK_END'\n"
+                "exec 1>&-\n"
+                "sleep 30\n",
+                encoding="utf-8",
+            )
+            hang_ssh.chmod(0o755)
+            sc_hang = dw_mod.StreamCollector(
+                "macos@fe80::1%en0", True, interval_s=1, top_n=5,
+                ticks_path=Path(td) / "ticks_hang.jsonl", lightweight=True,
+            )
+            t0_h = time.monotonic()
+            with mock.patch.object(dw_mod, "ssh_cmd_prefix", return_value=[str(hang_ssh), "ignored"]):
+                sc_hang._run()
+            self.assertLess(time.monotonic() - t0_h, 6.0)
+            self.assertIsNotNone(sc_hang.error)
+
             # 3. O7 real Red->Green: measure_app_switch returns lsappinfo_empty AND fallback frontmost() returns None -> 0 ui_hangs!
             class _EmptyLsappinfoPad:
                 def measure_app_switch(self, app, bundle_id=None, timeout_s=6.0):
@@ -1724,8 +1746,13 @@ class DailyWorkloadTests(unittest.TestCase):
                 )
             self.assertEqual(res_ep["ui_hangs"], 0)
 
-        # 4. O5 real Red->Green: firmware `[freq] set failed:` and `[s7] busy` rejected, while `busy=12% fail=0` accepted!
-        for bad_resp in ("[freq] set failed: SCMI unavailable", "[s7] busy"):
+        # 4. O5 real Red->Green: firmware `[freq] set failed:`, `[s7] busy`, `ok=0`, `worker busy` rejected; `ok=1` & `busy=12% fail=0` accepted!
+        for bad_resp in (
+            "[freq] set failed: SCMI unavailable",
+            "[s7] busy",
+            "[freq] set dom=0 lvl=5 ok=0 cur=0",
+            "[s6] worker busy\n[sys] info",
+        ):
             class _BadPad:
                 def __enter__(self): return self
                 def __exit__(self, *a): return False
@@ -1734,12 +1761,13 @@ class DailyWorkloadTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError, msg=f"Should reject {bad_resp!r}"):
                     dw_mod._apply_variant_cmd("serial:s6 freq set 0 1000", with_serial=True, host_override=None, use_lease=False)
 
-        class _OkPad:
-            def __enter__(self): return self
-            def __exit__(self, *a): return False
-            def serial_exec(self, _c, _e, timeout=6.0): return "[s6] ok busy=12% fail=0"
-        with mock.patch.object(dw_mod, "PadUI", return_value=_OkPad()):
-            dw_mod._apply_variant_cmd("serial:s6 freq burst on", with_serial=True, host_override=None, use_lease=False)
+        for ok_resp in ("[s6] ok busy=12% fail=0", "[freq] set dom=0 lvl=5 ok=1 cur=5"):
+            class _OkPad:
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+                def serial_exec(self, _c, _e, timeout=6.0): return ok_resp
+            with mock.patch.object(dw_mod, "PadUI", return_value=_OkPad()):
+                dw_mod._apply_variant_cmd("serial:s6 freq burst on", with_serial=True, host_override=None, use_lease=False)
 
 
 if __name__ == "__main__":
