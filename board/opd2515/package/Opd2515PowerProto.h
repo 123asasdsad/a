@@ -636,6 +636,10 @@ struct ThermalBlind {
 };
 // The hottest sensor stands in for a group (middle cores, prime cores, GPU) whose own do not answer, or say nothing above zero.
 inline int32_t groupTempDeciC(int32_t group, int32_t overall) { return group > 0 ? group : overall; }
+// Whether a group of cores has a reading of its own: a sensor is mapped (above kTsensInvalidDeciC) and it is not 0.0 or -0.1 C, what
+// a sensor without power or clock reads (the same values dieUnseen counts as empty).
+inline bool groupTempKnown(int32_t group) { return group > kTsensInvalidDeciC && group != 0 && group != -1; }
+inline int32_t groupOwnDeciC(const TsensSummary &s, uint32_t domain) { return domain == 0u ? s.perfMaxDeciC : s.primeMaxDeciC; }
 
 struct ThermalDomainCap {
     uint32_t topSustainedIdx;
@@ -813,6 +817,15 @@ inline uint32_t screenOffCeiling(const ScmiPerfLevel *levels, uint32_t count,
     return cap < ceiling ? cap : ceiling;
 }
 
+// The two ways above the sustained clocks, the 3.8 GHz boost of the big cores (screen on) and the screen-off clocks for work in the dark
+// (cpu.dark), both need the group's own temperature: a sensor without power looks like a cool cluster.
+inline bool cpuBoostAllowed(const TsensSummary &s, uint32_t domain, bool dark, bool turbo, bool allCoreHotCapped) {
+    return !dark && domain == 1u && turbo && !allCoreHotCapped && groupTempKnown(groupOwnDeciC(s, domain));
+}
+inline bool darkBusyAllowed(const TsensSummary &s, uint32_t domain, bool dark, bool enabled) {
+    return dark && enabled && groupTempKnown(groupOwnDeciC(s, domain));
+}
+
 // How far the processor may go, the user's choice (kern.opd2515.power_mode). None: nobody has chosen, only the governor's own limits.
 enum PowerMode : uint32_t { kPowerStock = 0u, kPowerSaver = 1u, kPowerFree = 2u, kPowerNone = 3u };
 constexpr uint32_t kPowerAtStart = kPowerNone;
@@ -956,7 +969,7 @@ inline uint32_t cpuGovStep(const ScmiPerfLevel *levels, uint32_t numLevels,
     bool inBoost = false;
     if (cfg.allowBoost && !smooth && !shutdownLatched && pressure == 0u &&
         lim == cfg.topSustainedIdx && cfg.maxBoostIdx > lim &&
-        busyPm > 820u && domTempDeciC > kTsensInvalidDeciC && domTempDeciC < cfg.boostMaxTempDeciC) {
+        busyPm > 820u && groupTempKnown(domTempDeciC) && domTempDeciC < cfg.boostMaxTempDeciC) {
         lim = (cfg.maxBoostIdx <= maxIdx) ? cfg.maxBoostIdx : maxIdx;
         inBoost = true;
     }
