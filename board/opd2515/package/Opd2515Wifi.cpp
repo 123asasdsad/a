@@ -742,7 +742,8 @@ extern "C" void opd_wifi_fault_note(OpdFaultEvent ev, uint32_t a, uint32_t b, ui
 
 extern "C" __attribute__((noinline))
 int opd_wifi_format_fault(char *buf, uint32_t cap) {
-    static const char *const names[] = {
+    // Inline short labels so they need no pointer entries in the kernel's constrained __DATA_CONST.
+    static const char names[][sizeof("FRESH_LINK_GUARD")] = {
         "REQUEST", "CACHE_HIT", "COALESCED", "JOIN_GUARD", "FRESH_LINK_GUARD",
         "COVERAGE_HIT", "AWDL_DATA_GUARD", "WMI_SUBMIT", "WMI_STARTED",
         "FOREIGN_CHANNEL", "HOME_CHANNEL", "COMPLETED", "ABORTED", "START_FAILED",
@@ -4824,6 +4825,27 @@ void wifiAwdlDoRoc(uint32_t freqMhz, uint32_t dwellMs) {
                          vdev, freqMhz, dwellMs, sid, ok ? 1u : 0u);
 }
 
+// Keep the large variadic argument area out of the clock/peer status frame.
+__attribute__((noinline))
+void wifiAwdlDumpFrameStats() {
+    const auto &a = gWifi.awdl;
+    sm8845_usbcon_printf(
+        "[awdl] stats: rx_psf=%u rx_mif=%u tx_psf=%u tx_mif=%u tx_data=%u rx_data=%u comp=%u/%u rec=%u txmode=%u tclComp=%u/%u offComp=%u/%u/%u defer=%u/%u/%u/%u wake=%u/%u/%u/%u scanSkip=%u amsdu=%u pad=%u osnap=%u fcs=%u rxOtherAct=%u drop(self=%u trunc=%u evict=%u raw=%u/%u/%u/%u) ucastMgmtErr=%u offLastErr=%u dropNotUp=%u\r\n",
+        a.rxPsfTotal, a.rxMifTotal, a.txPsfTotal, a.txMifTotal,
+        a.txDataTotal, a.rxDataTotal,
+        gWifi.awdlMgmtTxCompOk, gWifi.awdlMgmtTxCompErr, gWifi.awdlRecoverCount,
+        gWifi.awdlDataTxMode, gWifi.awdlTclCompOk, gWifi.awdlTclCompErr,
+        gWifi.awdlOffCompOk, gWifi.awdlOffCompErr, gWifi.awdlOffTxDropFull,
+        gWifi.awdlDeferEnq, gWifi.awdlDeferFlush, gWifi.awdlDeferTimeout, gWifi.awdlDeferDropFull,
+        gWifi.awdlWakeEnq, gWifi.awdlWakeSent, gWifi.awdlWakeDropExp, gWifi.awdlWakeDropFull,
+        gWifi.awdlScanSkipped,
+        a.drops.dataRxAmsdu, a.drops.dataRxQosPad, a.drops.dataRxOuterSnap, a.drops.dataRxFcsTrim,
+        gWifi.awdlActionRxOther,
+        a.drops.afSelfLoop, a.drops.afTruncTlv, a.drops.peerTableEvict,
+        a.drops.dataRxNotData, a.drops.dataRxBadDs, a.drops.dataRxBadLlc, a.drops.dataRxBadMagic,
+        gWifi.awdlUcastMgmtCompErr, gWifi.awdlOffLastErrStatus, gWifi.awdlTxDropNotUp);
+}
+
 __attribute__((noinline))
 void wifiAwdlDumpStatus() {
     const auto &a = gWifi.awdl;
@@ -4841,21 +4863,7 @@ void wifiAwdlDumpStatus() {
         a.topMaster[0], a.topMaster[1], a.topMaster[2],
         a.topMaster[3], a.topMaster[4], a.topMaster[5],
         a.topMasterMetric, a.distToMaster, (long long)a.masterTsfOffsetUs, a.activePeerCount());
-    sm8845_usbcon_printf(
-        "[awdl] stats: rx_psf=%u rx_mif=%u tx_psf=%u tx_mif=%u tx_data=%u rx_data=%u comp=%u/%u rec=%u txmode=%u tclComp=%u/%u offComp=%u/%u/%u defer=%u/%u/%u/%u wake=%u/%u/%u/%u scanSkip=%u amsdu=%u pad=%u osnap=%u fcs=%u rxOtherAct=%u drop(self=%u trunc=%u evict=%u raw=%u/%u/%u/%u) ucastMgmtErr=%u offLastErr=%u dropNotUp=%u\r\n",
-        a.rxPsfTotal, a.rxMifTotal, a.txPsfTotal, a.txMifTotal,
-        a.txDataTotal, a.rxDataTotal,
-        gWifi.awdlMgmtTxCompOk, gWifi.awdlMgmtTxCompErr, gWifi.awdlRecoverCount,
-        gWifi.awdlDataTxMode, gWifi.awdlTclCompOk, gWifi.awdlTclCompErr,
-        gWifi.awdlOffCompOk, gWifi.awdlOffCompErr, gWifi.awdlOffTxDropFull,
-        gWifi.awdlDeferEnq, gWifi.awdlDeferFlush, gWifi.awdlDeferTimeout, gWifi.awdlDeferDropFull,
-        gWifi.awdlWakeEnq, gWifi.awdlWakeSent, gWifi.awdlWakeDropExp, gWifi.awdlWakeDropFull,
-        gWifi.awdlScanSkipped,
-        a.drops.dataRxAmsdu, a.drops.dataRxQosPad, a.drops.dataRxOuterSnap, a.drops.dataRxFcsTrim,
-        gWifi.awdlActionRxOther,
-        a.drops.afSelfLoop, a.drops.afTruncTlv, a.drops.peerTableEvict,
-        a.drops.dataRxNotData, a.drops.dataRxBadDs, a.drops.dataRxBadLlc, a.drops.dataRxBadMagic,
-        gWifi.awdlUcastMgmtCompErr, gWifi.awdlOffLastErrStatus, gWifi.awdlTxDropNotUp);
+    wifiAwdlDumpFrameStats();
     uint32_t hiRel = 0u;
     for (uint32_t i = 8u; i < 16u; ++i) hiRel += gWifi.awdlTclRelHist[i];
     uint64_t cntvct = 0u;
@@ -5435,6 +5443,48 @@ void wifiAwdlTickWorker(uint64_t nowMs) {
 }
 
 #endif
+// Shared by the worker and the host queue tests. This resets only the
+// software fields owned by an attempt, never the radio, queue or power state.
+template <typename Station>
+static void clearJoinSoftware(Station &sta) {
+    memset(&sta.wpa2, 0, sizeof(sta.wpa2));
+    memset(&sta.sae, 0, sizeof(sta.sae));
+    memset(sta.connSsid, 0, sizeof(sta.connSsid));
+    memset(sta.connBssid, 0, sizeof(sta.connBssid));
+    sta.connSsidLen = 0u;
+    sta.connFreqMhz = 0u;
+    sta.connAid = 0u;
+    sta.connEnterprise = false;
+    sta.connAkm = opd2515_wpa2::kRsnAkmPsk;
+    sta.enterpriseMskPending = false;
+    sta.enterpriseMskReady = false;
+    sta.enterpriseMskLen = 0u;
+    memset(sta.enterprisePmk, 0, sizeof(sta.enterprisePmk));
+    sta.connPmf = false;
+    sta.connH2e = false;
+    sta.connHasAkmPsk = false;
+    sta.connHe = false;
+    sta.connHe160 = false;
+    sta.connHasHeCap = false;
+    sta.connHeCap = {};
+    sta.connHeOps = 0u;
+    sta.connBwMhz = 20u;
+    sta.saeRxState = 0u;
+}
+
+template <typename Station>
+static void clearPreparedJoin(Station &sta) {
+    clearJoinSoftware(sta);
+    sta.connRssiDbm = 0;
+}
+
+template <typename Station>
+static bool discardSupersededJoin(uint32_t gen, Station &sta) {
+    if (opd2515_a80211::joinRequestCurrent(gen)) return false;
+    clearPreparedJoin(sta);
+    return true;
+}
+
 // A join replacing an old link must honor a disconnect requested during teardown.
 bool wifiDoDisconnect() {
 #ifndef OPD2515_WIFI_QUEUE_HOST_TEST
@@ -5492,29 +5542,7 @@ bool wifiDoDisconnect() {
     }
     gWifi.staReoPool.releaseAll();
     gWifi.staState = gWifi.vdevCreated ? OPD_STA_IDLE : OPD_STA_OFF;
-    memset(&gWifi.wpa2, 0, sizeof(gWifi.wpa2));
-    memset(&gWifi.sae, 0, sizeof(gWifi.sae));
-    memset(gWifi.connSsid, 0, sizeof(gWifi.connSsid));
-    memset(gWifi.connBssid, 0, sizeof(gWifi.connBssid));
-    gWifi.connSsidLen = 0u;
-    gWifi.connFreqMhz = 0u;
-    gWifi.connAid = 0u;
-    gWifi.connEnterprise = false;
-    gWifi.connAkm = opd2515_wpa2::kRsnAkmPsk;
-    gWifi.enterpriseMskPending = false;
-    gWifi.enterpriseMskReady = false;
-    gWifi.enterpriseMskLen = 0u;
-    memset(gWifi.enterprisePmk, 0, sizeof(gWifi.enterprisePmk));
-    gWifi.connPmf = false;
-    gWifi.connH2e = false;
-    gWifi.connHasAkmPsk = false;
-    gWifi.connHe = false;
-    gWifi.connHe160 = false;
-    gWifi.connHasHeCap = false;
-    gWifi.connHeCap = {};
-    gWifi.connHeOps = 0u;
-    gWifi.connBwMhz = 20u;
-    gWifi.saeRxState = 0u;
+    clearJoinSoftware(gWifi);
     __atomic_store_n(&gWifi.staPsEnabled, false, __ATOMIC_RELEASE);
 #endif
     IOLockLock(gWifi.lock);
@@ -5660,14 +5688,13 @@ void wifiDoConnect(const PendingConnectReq &req) {
     uint8_t  failStage  = OPD_JSTG_NONE;
     uint16_t failStatus = 0u;
     int      failRes    = OPD_WIFI_RES_FAIL;
-    gWifi.activeConnGen = req.gen;
-    auto failEarly = []() {
+    auto failEarly = [&req]() {
         gWifi.lastConnResult = OPD_WIFI_RES_FAIL;
-        __atomic_store_n(&gWifi.doneConnGen, gWifi.activeConnGen, __ATOMIC_RELEASE);
+        __atomic_store_n(&gWifi.doneConnGen, req.gen, __ATOMIC_RELEASE);
         __atomic_fetch_add(&gWifi.connDoneSeq, 1u, __ATOMIC_RELEASE);
         if (gWifi.cb.onConnectDone) gWifi.cb.onConnectDone(OPD_WIFI_RES_FAIL);
     };
-    if (opd2515_wifi_teardown_pending()) return failEarly();
+    if (!opd2515_a80211::joinRequestCurrent(req.gen)) return failEarly();
     if (!gWifi.vdevCreated && !wifiRunWmiInitAndVdev()) {
         opd_wifi_diag_push(&gWifi.diagRing, OPD_JSTG_INIT, 1u, 0u, 0u, 0u, 0u, req.ssid, req.ssidLen);
         return failEarly();
@@ -5676,9 +5703,12 @@ void wifiDoConnect(const PendingConnectReq &req) {
     if (gWifi.scanActive) {
         wifiStopActiveScan(800u);
     }
-    const bool replacingLink = gWifi.vdevUp || gWifi.peerCreated || gWifi.vdevStarted;
-    if (replacingLink && wifiDoDisconnect()) return failEarly();
-    if (opd2515_wifi_teardown_pending()) return failEarly();
+    // Teardown may report link loss for the old generation or let another
+    // request supersede this one. Publish the new owner only after draining.
+    if (!opd2515_a80211::activateJoinAfterDrain(gWifi, req.gen, wifiDoDisconnect)) {
+        return failEarly();
+    }
+    clearPreparedJoin(gWifi);
 
     uint64_t ageMs = 0;
     auto findMatchingAp = [&]() -> int {
@@ -5761,19 +5791,19 @@ void wifiDoConnect(const PendingConnectReq &req) {
 
     int bestIdx = findMatchingAp();
     if (bestIdx < 0) {
+        if (!opd2515_a80211::joinRequestCurrent(req.gen)) return failEarly();
         sm8845_usbcon_printf("[wifi] JOIN: no fresh match hasBssid=%u, trying directed scan\r\n",
                              req.hasBssid ? 1u : 0u);
         if (wifiStartScanHw(req.ssid, req.ssidLen, nullptr, 0u)) {
-            for (uint32_t ms = 0; ms < 4500u && gWifi.scanActive; ms += 5u) {
-                wmiDrainEvents(16u, false);
-                IOSleep(5);
-            }
-            if (gWifi.scanActive) wifiStopActiveScan(500u);
+            if (!opd2515_a80211::waitForDirectedJoinScan(req.gen, gWifi.scanActive,
+                    [](uint32_t ms) { wmiDrainEvents(16u, false); IOSleep(ms); },
+                    [](uint32_t ms) { wifiStopActiveScan(ms); })) return failEarly();
         }
         bestIdx = findMatchingAp();
     }
 
     if (bestIdx < 0) {
+        if (!opd2515_a80211::joinRequestCurrent(req.gen)) return failEarly();
         sm8845_usbcon_printf("[wifi] JOIN: NOT_FOUND hasBssid=%u cached=%u\r\n",
                              req.hasBssid ? 1u : 0u, gWifi.numAps);
         opd_wifi_diag_push(&gWifi.diagRing, OPD_JSTG_NOT_FOUND, static_cast<uint16_t>(gWifi.numAps),
@@ -5832,6 +5862,8 @@ void wifiDoConnect(const PendingConnectReq &req) {
         gWifi.peerCreateStatus = 0xffu;
         uint8_t pbuf[0x2cu];
         buildWmiPeerCreateCmd(pbuf, 0u, gWifi.connBssid, 0u);
+        // Matching and key setup can outlive the request that started them.
+        if (discardSupersededJoin(req.gen, gWifi)) return failEarly();
         if (!wmiSendCmd(kWmiCmdPeerCreate, pbuf, sizeof(pbuf))) {
             failStage = OPD_JSTG_PEER_CREATE; failStatus = 0xfffdu; failRes = OPD_WIFI_RES_FAIL;
             goto fail_join;
@@ -6405,11 +6437,8 @@ static void runQueueStep() {
                                static_cast<uint8_t>(gWifi.eapolRxCount), static_cast<uint8_t>(gWifi.eapolTxCount),
                                gWifi.connSsid, gWifi.connSsidLen);
             wifiDumpDpRegs("wpa2-timeout");
-            wifiDoDisconnect();
-            gWifi.lastConnResult = OPD_WIFI_RES_TIMEOUT;
-            __atomic_store_n(&gWifi.doneConnGen, gWifi.activeConnGen, __ATOMIC_RELEASE);
-            __atomic_fetch_add(&gWifi.connDoneSeq, 1u, __ATOMIC_RELEASE);
-            if (gWifi.cb.onConnectDone) gWifi.cb.onConnectDone(OPD_WIFI_RES_TIMEOUT);
+            if (opd2515_a80211::completeJoinTimeoutAfterDrain(gWifi, wifiDoDisconnect) && gWifi.cb.onConnectDone)
+                gWifi.cb.onConnectDone(OPD_WIFI_RES_TIMEOUT);
         }
 
         if ((rxBatch > 0u || wmiBatch > 0u) && ++busyBatches < 32u) continue;
@@ -6677,6 +6706,10 @@ extern "C" uint32_t opd2515_wifi_get_queued_join_gen(void) {
     return __atomic_load_n(&gWifi.queuedConnGen, __ATOMIC_ACQUIRE);
 }
 
+extern "C" uint32_t opd2515_wifi_get_active_join_gen(void) {
+    return __atomic_load_n(&gWifi.activeConnGen, __ATOMIC_ACQUIRE);
+}
+
 extern "C" uint32_t opd2515_wifi_get_done_join_gen(void) {
     return __atomic_load_n(&gWifi.doneConnGen, __ATOMIC_ACQUIRE);
 }
@@ -6690,12 +6723,31 @@ extern "C" void opd2515_wifi_req_disconnect(void) {
     IOLock *const lock = gWifi.lock;
     if (lock) IOLockLock(lock);
     if (lock) gWifi.pendConn.pending = false;
+    __atomic_store_n(&gWifi.queuedConnGen, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gWifi.pendDisconnect, true, __ATOMIC_RELEASE);
     if (lock) IOLockUnlock(lock);
 }
 
 extern "C" bool opd2515_wifi_teardown_pending(void) {
     return __atomic_load_n(&gWifi.pendDisconnect, __ATOMIC_ACQUIRE);
+}
+
+// The serial command also works before the network bridge is attached.
+// Hold the queue lock across the generation check and snapshot so another
+// producer cannot enqueue C and let its result replace B's in between.
+static opd2515_a80211::ManualJoin wifiManualJoinStatus(uint32_t gen, uint32_t prevSeq) {
+    opd2515_a80211::ManualJoin snapshot;
+    IOLockLock(gWifi.lock);
+    if (opd2515_a80211::joinRequestCurrent(gen)) {
+        snapshot.gen = gen;
+        if (!gWifi.pendConn.pending && __atomic_load_n(&gWifi.connDoneSeq, __ATOMIC_ACQUIRE) != prevSeq &&
+            opd2515_wifi_get_done_join_gen() == gen) {
+            snapshot.result = gWifi.lastConnResult;
+            snapshot.state = gWifi.staState;
+        }
+    }
+    IOLockUnlock(gWifi.lock);
+    return snapshot;
 }
 
 #ifndef OPD2515_WIFI_QUEUE_HOST_TEST
@@ -7442,20 +7494,18 @@ extern "C" void opd2515_wifi_run_cmd(const char *subcmd) {
             sm8845_usbcon_printf("[wifi] usage: s6 wifi join <ssid> [passphrase]\r\n");
             return;
         }
-        uint32_t prevSeq = __atomic_load_n(&gWifi.connDoneSeq, __ATOMIC_ACQUIRE);
-        opd2515_wifi_net_note_manual_join();
-        if (opd2515_wifi_req_connect(reinterpret_cast<const uint8_t *>(p), static_cast<uint8_t>(slen),
-                                     nullptr, psk, static_cast<uint32_t>(plen)) == 0) {
-            for (uint32_t ms = 0; ms < 12000u; ms += 50u) {
-                if (__atomic_load_n(&gWifi.connDoneSeq, __ATOMIC_ACQUIRE) != prevSeq) break;
-                IOSleep(50);
-            }
-            sm8845_usbcon_printf("[wifi] join result=%d state=%u\r\n", gWifi.lastConnResult, gWifi.staState);
-        }
+        const uint32_t prevSeq = __atomic_load_n(&gWifi.connDoneSeq, __ATOMIC_ACQUIRE);
+        const uint32_t gen = opd2515_wifi_net_manual_join(
+            reinterpret_cast<const uint8_t *>(p), static_cast<uint8_t>(slen), psk, static_cast<uint32_t>(plen));
+        if (!gen) return;
+        const auto done = opd2515_a80211::waitForManualJoin(gen,
+            [=] { return wifiManualJoinStatus(gen, prevSeq); }, [](uint32_t ms) { IOSleep(ms); });
+        if (!done.gen) sm8845_usbcon_printf("[wifi] join cancelled gen=%u\r\n", gen);
+        else if (done.result < 0) sm8845_usbcon_printf("[wifi] join wait timeout gen=%u\r\n", gen);
+        else sm8845_usbcon_printf("[wifi] join result=%d state=%u\r\n", done.result, done.state);
         return;
     }
     if (strcmp(subcmd, "leave") == 0) {
-        opd2515_wifi_req_disconnect();
         opd2515_wifi_net_on_manual_leave();
         sm8845_usbcon_printf("[wifi] disconnect signaled\r\n");
         return;

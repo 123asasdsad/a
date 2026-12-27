@@ -116,7 +116,7 @@ void opd2515_wifi_net_attach(void);
 bool opd2515_wifi_net_is_attached(void);
 void opd2515_wifi_net_dump_stats(void);
 void opd2515_wifi_net_on_client_opened(void);
-void opd2515_wifi_net_note_manual_join(void);
+uint32_t opd2515_wifi_net_manual_join(const uint8_t *ssid, uint8_t ssidLen, const char *pass, uint32_t passLen);
 void opd2515_wifi_net_on_manual_leave(void);
 bool opd2515_wifi_net_retry_pending(void);
 bool opd2515_wifi_net_retry_offline(void);
@@ -146,6 +146,7 @@ int  opd2515_wifi_req_connect_ex(const uint8_t *ssid, uint8_t ssidLen, const uin
                                  const char *pass, uint32_t passLen, bool isRawPmk);
 bool opd2515_wifi_has_pending_connect(void);
 uint32_t opd2515_wifi_get_queued_join_gen(void);
+uint32_t opd2515_wifi_get_active_join_gen(void);
 uint32_t opd2515_wifi_get_done_join_gen(void);
 void opd2515_wifi_req_disconnect(void);
 bool opd2515_wifi_teardown_pending(void);
