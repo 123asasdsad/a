@@ -4,6 +4,7 @@
 // trackpad<->touch lockscreen guard, and Unix domain socket IPC (/var/run/org.unixnu.opdunlock.sock).
 // Who may do what goes by the user and the program of the other side (LOCAL_PEERCRED, LOCAL_PEERTOKEN);
 // what that gives and what it does not: peerRights() in OPDUnlockCore.h.
+// Also passes powerd's display state on to the display driver (OPDDisplayStateRelay.h).
 
 #import <Foundation/Foundation.h>
 #import <SystemConfiguration/SystemConfiguration.h>
@@ -11,6 +12,7 @@
 #include <libproc.h>
 #include <mach/mach_time.h>
 #include <bsm/libbsm.h>
+#include "OPDDisplayStateRelay.h"
 #include "OPDIdleDisplayMonitor.h"
 #include "OPDIdleDisplayPreferences.h"
 #include <pwd.h>
@@ -986,6 +988,7 @@ int main() {
 
     os_log(OS_LOG_DEFAULT, "[opd-unlockd] Listening on %{public}s (pid=%d)", kSockPath, getpid());
 
+    opd_display_state::start();
     startIdleDisplayMonitor();
     while (gRunning) {
         int cfd = accept(sfd, nullptr, nullptr);

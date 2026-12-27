@@ -377,7 +377,9 @@ write_if_changed(OUT / 'OriginalLegacyFramebufferABI.h', header)
 #   - create fenceTimer in startVsync() so CPU copy path can safely wait for Adreno 829 GPU fences
 #   - 200 ms safety timeout on CPU fence wait so a GPU stall can never hang display presentation
 #   - hot-tunable GPU fence wait before CPU copy (opd2515_fb_cpu_fence_wait, fixes desktop flicker)
-#   - hot-tunable anti-blank guard (opd2515_fb_noblank, stops macOS idle display-sleep blackouts)
+#   - hot-tunable anti-blank guard (opd2515_fb_noblank): a black frame stays off the screen and wakes the display; with
+#     kern.opd2515.mac_display_follow on, powerd's display state decides whether macOS turned its display off (the panel
+#     goes off) or not (the display is woken)
 #   - hot-tunable differential CPU copy (opd2515_fb_diff_mode)
 nld_orig = (ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp').read_text()
 nld_patches = [
@@ -396,7 +398,8 @@ nld_patches = [
         'extern volatile uint32_t opd2515_fb_blank_suppressed;\n'
         'extern volatile uint32_t opd2515_fb_perf_active;\n'
         'extern void opd2515_fb_perf_on_latch(uint64_t latchUs, uint32_t fenceWaitUs, uint32_t latchUsDur, uint64_t contentHash, bool pendingTimeout, bool readErr);\n'
-        'extern void opd2515_fb_notify_blank_suppressed(void);\n'
+        'extern void opd2515_buttons_blank_kept(void);\n'
+        'extern void native_legacy_draw_kept_blank(void);\n'
         'extern int opd2515_buttons_is_screen_off(void);\n'
         'extern int opd2515_buttons_is_sleep_paced(void);\n'
         'extern bool opd2515_gpu_agx_up(void);\n'
@@ -850,11 +853,53 @@ nld_patches = [
         '                if(opd2515_fb_blank_suppressed<=8) {\n'
         '                    IOLog("OPD2515-FB: blank swap #%u suppressed (noblank=1)\\n",opd2515_fb_blank_suppressed);\n'
         '                }\n'
-        '                opd2515_fb_notify_blank_suppressed();\n'
+        '                blankKept=true;\n'
+        '                opd2515_buttons_blank_kept();\n'
         '            } else if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),\n'
         '                bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {\n'
         '                if(!dpout)native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'
         '            } else { dpoClean(); }',
+    ),
+    # A black frame kept off the screen that turns out to be macOS's display off is drawn late
+    # (native_legacy_draw_kept_blank, from Opd2515Buttons.cpp), unless a frame followed it. It is drawn only while direct
+    # scan-out runs (gDirectDisplay set: started, dpu-scanout 2, not revoked) and the boot framebuffer is on screen.
+    (
+        '        if(!surface->metaCast("IOSurface"))return;',
+        '        blankKept=false;\n'
+        '        if(!surface->metaCast("IOSurface"))return;',
+    ),
+    (
+        '    friend void native_legacy_direct_snapshot(void);',
+        '    friend void native_legacy_direct_snapshot(void);\n'
+        '    friend void native_legacy_draw_kept_blank(void);\n'
+        '    bool blankKept=false; // the boot memory is on screen and holds the picture from before a black frame\n'
+        '    void drawKeptBlank() {\n'
+        '        IOWorkLoop *loop=getWorkLoop();\n'
+        '        if(!loop)return;\n'
+        '        loop->runAction([](OSObject *owner,void *,void *,void *,void *)->IOReturn {\n'
+        '            auto *d=static_cast<NativeLegacyDisplay *>(owner);\n'
+        '            PE_Video video={};uint32_t width=0,height=0;d->getDisplayDimensions(&width,&height);\n'
+        '            if(!d->blankKept || !d->directBoot || !d->bootMapping || d->scanVideo(&video) ||\n'
+        '               video.v_baseAddr!=d->bootMapping->getPhysicalAddress())return kIOReturnSuccess;\n'
+        '            d->blankKept=false;d->shadowValid=false;\n'
+        '            (void)native_legacy_fill_pixels(reinterpret_cast<volatile void *>(d->bootMapping->getVirtualAddress()),\n'
+        '                d->bootMapping->getLength(),video.v_rowBytes,width,height,0xff000000U);\n'
+        '            __asm__ volatile("dsb sy" ::: "memory");\n'
+        '            return kIOReturnSuccess;\n'
+        '        },this);\n'
+        '    }',
+    ),
+    (
+        'IOService *native_legacy_display_allocate(void) {return new NativeLegacyDisplay;}',
+        '// Takes the display\'s work loop: call it from a thread that may block.\n'
+        'extern "C" void native_legacy_draw_kept_blank(void) {\n'
+        '    IOLock *lock=__atomic_load_n(&gSnapshotLock,__ATOMIC_ACQUIRE);\n'
+        '    if(!lock)return;\n'
+        '    IOLockLock(lock);\n'
+        '    if(NativeLegacyDisplay *d=__atomic_load_n(&gDirectDisplay,__ATOMIC_ACQUIRE))d->drawKeptBlank();\n'
+        '    IOLockUnlock(lock);\n'
+        '}\n'
+        'IOService *native_legacy_display_allocate(void) {return new NativeLegacyDisplay;}',
     ),
     (
         '        // Surfaces may be write-combined (iPadOS 27 display surfaces are): reading them uncached costs seconds per frame. Read through\n'

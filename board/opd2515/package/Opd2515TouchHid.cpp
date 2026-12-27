@@ -46,6 +46,9 @@
 extern kmod_info_t g_kernel_kmod_info;
 
 extern "C" int opd2515_sleep_on_its_way(void);   // Opd2515Sleep.cpp
+// A keepalive that is due: Opd2515Buttons sends it on its own thread while the panel follows macOS's display.
+extern "C" bool opd2515_buttons_keepalive_for_mac(void);
+extern "C" void opd2515_kbd_keepalive_send(void);
 extern "C" {
 extern void opd2515_buttons_set_display_rotation(uint32_t rot, int dynamicVol);
 extern int  opd2515_buttons_is_screen_off(void);
@@ -1122,8 +1125,7 @@ void kbdWorkerThread(void *, wait_result_t) {
                     absolutetime_to_nanoseconds(now - lastKeepaliveAbs, &dtNs);
                     if (dtNs >= static_cast<uint64_t>(kaSec) * 1000000000ULL) {
                         lastKeepaliveAbs = now;
-                        reportPmUserActivity();
-                        __atomic_fetch_add(&gKeepaliveCount, 1u, __ATOMIC_RELAXED);
+                        if (!opd2515_buttons_keepalive_for_mac()) opd2515_kbd_keepalive_send();
                     }
                 }
             }
@@ -2499,6 +2501,12 @@ void opd2515_kbd_set_keepalive(uint32_t sec) {
 
 uint32_t opd2515_kbd_get_keepalive(void) {
     return __atomic_load_n(&gKeepaliveSec, __ATOMIC_ACQUIRE);
+}
+
+// One keepalive: user activity for macOS, which holds off its display sleep.
+void opd2515_kbd_keepalive_send(void) {
+    reportPmUserActivity();
+    __atomic_fetch_add(&gKeepaliveCount, 1u, __ATOMIC_RELAXED);
 }
 
 void opd2515_touch_post_lock_action(void) {

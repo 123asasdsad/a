@@ -1552,6 +1552,9 @@ def gate_c_host_unit_test(
             ],
         ),
         ("test_display_icc_extractor", "tests/test_display_icc_extractor.py", ["scripts/extract_display_icc.py"]),
+        ("test_opd_sleepd", "tests/test_opd_sleepd.py", [
+            "tests/opd_sleepd_harness.c", "tools/tablet/opd-sleepd/opd-sleepd.c",
+        ]),
     ):
         tpath = ROOT / test_rel
         if run_portable and tpath.is_file():

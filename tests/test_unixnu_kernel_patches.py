@@ -583,6 +583,73 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 self.assertEqual(after, before)
                 self.assertEqual(peu.ensure_boot_guard(updated), (updated, False))
 
+    def test_black_frame_waits_for_macos_display_state(self) -> None:
+        # A black frame kept off the screen goes to the decision that follows macOS's display
+        # (Opd2515Buttons.cpp), not straight to the display wake, and opd-unlockd feeds it powerd's state.
+        build = BUILD_DRIVERS_PY.read_text(encoding="utf-8")
+        blank = build[build.index("blank swap #%u suppressed (noblank=1)"):]
+        blank = blank[:blank.index("} else if(!native_legacy_fill_pixels(")]
+        self.assertIn("opd2515_buttons_blank_kept();", blank)
+        self.assertNotIn("opd2515_fb_notify_blank_suppressed();", blank)
+        self.assertIn("'extern void opd2515_buttons_blank_kept(void);\\n'", build)
+        pkg = BOARD_DIR / "package"
+        buttons = (pkg / "Opd2515Buttons.cpp").read_text(encoding="utf-8")
+        for name in ("opd2515_buttons_blank_kept(void)", "opd2515_buttons_mac_display_set(int32_t on)",
+                     "opd2515_buttons_follow_mac_display(bool on)"):
+            self.assertIn(f'extern "C" ', buttons[:buttons.index(name)][-40:], name)
+        hwmon = (pkg / "Opd2515HwMon.cpp").read_text(encoding="utf-8")
+        self.assertRegex(hwmon, r'regChild\(&gOidMacDisplay,\s*"mac_display",\s*kRwIntRoot,\s*sysctlMacDisplay')
+        unlock = RELEASE_ROOT / "tools" / "tablet" / "OPDUnlock"
+        self.assertIn("opd_display_state::start();", (unlock / "opd-unlockd.mm").read_text(encoding="utf-8"))
+        self.assertIn('"$SCRIPT_DIR/OPDDisplayStateRelay.mm"', (unlock / "build_and_install.sh").read_text(encoding="utf-8"))
+        relay = (unlock / "OPDDisplayStateRelay.h").read_text(encoding="utf-8")
+        self.assertIn('kSysctl[] = "kern.opd2515.mac_display"', relay)
+
+    def test_following_macos_display_is_a_hot_toggle_off_by_default(self) -> None:
+        # AGENTS.md Hot-Toggle First: following macOS's display is off until switched on, and while it is off the
+        # touch driver's keepalive runs as set.
+        pkg = BOARD_DIR / "package"
+        hwmon = (pkg / "Opd2515HwMon.cpp").read_text(encoding="utf-8")
+        self.assertRegex(hwmon, r'regChild\(&gOidMacFollow,\s*"mac_display_follow",\s*kRwIntRoot,\s*sysctlMacFollow')
+        buttons = (pkg / "Opd2515Buttons.cpp").read_text(encoding="utf-8")
+        self.assertIn('strncmp(arg, "macos ", 6) == 0', buttons)
+        self.assertIn("MacDisplay gMac = {};", buttons)  # enabled starts at 0
+        kept = buttons[buttons.index('extern "C" void opd2515_buttons_blank_kept(void) {'):]
+        self.assertIn("!macFollows()", kept[:kept.index("macArm(")])
+        touch = (pkg / "Opd2515TouchHid.cpp").read_text(encoding="utf-8")
+        self.assertIn("if (!opd2515_buttons_keepalive_for_mac()) opd2515_kbd_keepalive_send();", touch)
+        self.assertIn("static volatile uint32_t gKeepaliveSec = 45u;", touch)
+
+    def test_panel_off_for_macos_draws_the_kept_black_frame(self) -> None:
+        # A panel that goes off for macOS's display must not show the picture from before the black frame when the
+        # power key lights it again: the kept frame is drawn first.
+        build = BUILD_DRIVERS_PY.read_text(encoding="utf-8")
+        blank = build[build.index("blank swap #%u suppressed (noblank=1)"):]
+        blank = blank[:blank.index("} else if(!native_legacy_fill_pixels(")]
+        self.assertLess(blank.index("blankKept=true;"), blank.index("opd2515_buttons_blank_kept();"))
+        self.assertIn("'extern void native_legacy_draw_kept_blank(void);\\n'", build)
+        self.assertIn("'extern \"C\" void native_legacy_draw_kept_blank(void) {\\n'", build)
+        self.assertIn("'        blankKept=false;\\n'", build)  # a later frame replaces the kept one
+        buttons = (BOARD_DIR / "package" / "Opd2515Buttons.cpp").read_text(encoding="utf-8")
+        off = buttons[buttons.index("case opd_mac_display::kOff:"):]
+        off = off[:off.index("break;")]
+        self.assertLess(off.index("native_legacy_draw_kept_blank();"), off.index("opd2515_buttons_follow_mac_display(false)"))
+
+    def test_native_legacy_display_patches_apply_in_order(self) -> None:
+        # Every Stage 5C patch, the kept black frame's included, finds its anchor in the checked-out driver.
+        import ast
+        nld_cpp = UNIXNU_DIR / "drivers" / "GopFramebuffer" / "NativeLegacyDisplay.cpp"
+        if not nld_cpp.is_file():
+            self.skipTest("work/UniXNU/drivers/GopFramebuffer not checked out")
+        tree = ast.parse(BUILD_DRIVERS_PY.read_text(encoding="utf-8"))
+        patches = next(ast.literal_eval(node.value) for node in tree.body
+                       if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "nld_patches")
+        text = nld_cpp.read_text(encoding="utf-8")
+        for idx, (old, new) in enumerate(patches):
+            self.assertIn(old, text, f"NativeLegacyDisplay patch #{idx} has no anchor")
+            text = text.replace(old, new, 1)
+        self.assertIn('extern "C" void native_legacy_draw_kept_blank(void) {', text)
+
     def test_panel_mask_matches_coloros_codec(self) -> None:
         import hashlib
         import runpy

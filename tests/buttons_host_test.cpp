@@ -103,6 +103,53 @@ int main() {
         assert(recommendedButtonPollMs(false, false, false, false) == 25u);
     }
 
-    std::puts("PASS: buttons_host_test (default-off, screenOff guard, atomic-snapshot long-press, combo cancel, bounds, 25ms poll ASan+UBSan)");
+    // 6. macOS's display on lights only a panel that went off for macOS and has not changed since
+    {
+        static_assert(macLightsPanel(true, 7u, 7u), "off for macOS, unchanged: macOS's on lights it");
+        assert(!macLightsPanel(false, 7u, 7u)); // already on
+        assert(!macLightsPanel(true, 7u, 9u));  // the power key turned it on and off again
+        assert(!macLightsPanel(true, 7u, 8u));  // the power key turned it on, the cover off again
+        assert(!macLightsPanel(true, 0u, 0u));  // never off for macOS
+    }
+
+    // 7. The mark of a panel that is off for macOS, through the requests that applyScreenOffHardwareLocked gets
+    {
+        struct Panel {
+            bool off = false;
+            uint64_t epoch = 0u, mark = 0u;
+            unsigned told = 0u; // changes announced to screen_wait (opd-sleepd)
+            void request(bool wantOff, bool forMac) {
+                const uint64_t next = wantOff != off ? epoch + 1u : epoch;
+                const uint64_t newMark = macOffAfter(mark, wantOff, off, forMac, next);
+                if (next != epoch || newMark != mark) ++told;
+                mark = newMark;
+                epoch = next;
+                off = wantOff;
+            }
+            bool offForMac() const { return macLightsPanel(off, mark, epoch); }
+        };
+        Panel p;
+        p.request(true, true);
+        assert(p.offForMac() && p.told == 1u);   // macOS's display off
+        p.request(true, true);
+        assert(p.offForMac() && p.told == 1u);   // a second report changes nothing
+        p.request(false, false);
+        assert(!p.offForMac() && p.told == 2u);  // the power key (or macOS's display on) lights it
+        p.request(true, false);
+        assert(!p.offForMac() && p.mark == 0u);  // the power key or the cover: not for macOS
+        Panel cover;
+        cover.request(true, true);
+        cover.request(true, false);              // the cover closes on a panel off for macOS
+        assert(!cover.offForMac() && cover.off && cover.told == 2u);
+        Panel sleep;
+        sleep.request(true, true);
+        sleep.request(true, false);              // the system goes to sleep: a wake must not light it
+        assert(!macLightsPanel(sleep.off, sleep.mark, sleep.epoch));
+        Panel lit;
+        lit.request(false, false);               // a request to light a lit panel changes nothing
+        assert(lit.told == 0u && lit.epoch == 0u);
+    }
+
+    std::puts("PASS: buttons_host_test (default-off, screenOff guard, atomic-snapshot long-press, combo cancel, bounds, 25ms poll, macOS relight, mac-off mark ASan+UBSan)");
     return 0;
 }

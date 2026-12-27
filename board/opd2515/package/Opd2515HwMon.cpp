@@ -52,6 +52,11 @@ void     opd2515_thermal_get_cpu_state(uint32_t *outPerfMhz, uint32_t *outPrimeM
                                        uint8_t *outGovOn, uint8_t *outPressure,
                                        uint32_t *outDdrKbps);
 int      opd2515_buttons_screen_wait(uint32_t seen, uint32_t timeoutMs, uint32_t *now);
+int      opd2515_buttons_mac_display_set(int32_t on);
+int32_t  opd2515_buttons_mac_display_state(void);
+int      opd2515_buttons_off_for_mac(void);
+int      opd2515_buttons_mac_follow_set(int32_t on);
+int32_t  opd2515_buttons_mac_follow_get(void);
 uint32_t opd2515_thermal_get_profile(void);
 int      opd2515_thermal_set_profile(uint32_t p);
 uint32_t opd2515_power_mode_get(void);
@@ -192,6 +197,9 @@ static struct sysctl_oid       gOidTorchStatus = {};
 static struct sysctl_oid       gOidDpEnable = {};
 static struct sysctl_oid       gOidDpStatus = {};
 static struct sysctl_oid       gOidIdleEnable = {}, gOidIdleRequest = {}, gOidIdleStatus = {};
+static struct sysctl_oid       gOidMacDisplay = {};
+static struct sysctl_oid       gOidOffForMac = {};
+static struct sysctl_oid       gOidMacFollow = {};
 static IOLock                 *gIdleStatusLock = nullptr;
 
 static uint64_t hwmonNowMs() {
@@ -1142,6 +1150,25 @@ static int sysctlIdleStatus(struct sysctl_oid *, void *, int, struct sysctl_req 
     return sysctlDiagString(req, gIdleStatusLock, 768u, opd2515_idle_status);
 }
 
+static int sysctlOffForMac(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int val = opd2515_buttons_off_for_mac();
+    return sysctl_handle_int(nullptr, &val, 0, req);
+}
+
+static int sysctlMacFollow(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int val = static_cast<int>(opd2515_buttons_mac_follow_get());
+    const int err = sysctl_handle_int(nullptr, &val, 0, req);
+    if (err || req->newptr == USER_ADDR_NULL) return err;
+    return opd2515_buttons_mac_follow_set(val);
+}
+
+static int sysctlMacDisplay(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int val = static_cast<int>(opd2515_buttons_mac_display_state());
+    const int err = sysctl_handle_int(nullptr, &val, 0, req);
+    if (err || req->newptr == USER_ADDR_NULL) return err;
+    return opd2515_buttons_mac_display_set(val);
+}
+
 extern "C" uint32_t opd2515_battery_get_sleep_poll_ms(void);
 extern "C" int opd2515_battery_set_sleep_poll_ms(uint32_t ms);
 
@@ -1208,6 +1235,9 @@ static void registerSysctls() {
     regChild(&gOidHallEnable,  "hall_enable",  kRwInt,    sysctlHallEnable,  "I", "Hall magnetic cover enable (0/1)");
     regChild(&gOidFbPerf,      "fb_perf",      kRwInt,    sysctlFbPerf,      "I", "120Hz frame pacing sampler (0=off, 1=light, 2=full)");
     regChild(&gOidScreenWait,  "screen_wait",  kRwIntRoot, sysctlScreenWait, "I", "Screen state, bit 0 = off; written {state seen, ms}: wait for another one");
+    regChild(&gOidMacDisplay,  "mac_display",  kRwIntRoot, sysctlMacDisplay, "I", "powerd's display state, written by opd-unlockd (0=off 1=on, -1=not yet)");
+    regChild(&gOidOffForMac,   "screen_off_for_mac", kRoInt, sysctlOffForMac, "I", "1 = the panel is off because macOS turned its display off");
+    regChild(&gOidMacFollow,   "mac_display_follow", kRwIntRoot, sysctlMacFollow, "I", "The panel follows macOS's display off and on (0=off, default; 1=on)");
     regChild(&gOidSleepStatus, "sleep_status", kRoString, sysctlSleepStatus, "A", "Platform sleep: counters, the last wake's reason, what each part answered");
     regChild(&gOidSleepWakeAfter, "sleep_wake_after", kRwIntRoot, sysctlSleepWakeAfter, "I", "Seconds after which a system sleep ends by itself (0=off, for tests)");
     regChild(&gOidSleepDepth, "sleep_depth", kRwIntRoot, sysctlSleepDepth, "I", "Platform sleep depth of the boot core: 0 WFI, 1 C4, 2 CL5, 3 SS3");

@@ -4,6 +4,8 @@
 // The power key and the cover turn the panel off below macOS, which goes on believing that its display is lit and would never sleep by
 // itself. This daemon waits inside the kernel (kern.opd2515.screen_wait, no polling) for the screen to change, looks who holds a power
 // assertion (music, a download, caffeinate, ...) and otherwise calls IOPMSleepSystem. It never turns the screen off.
+// A panel that went off because macOS turned its display off (display sleep) is left to macOS when macOS's own system sleep
+// is set for the power source in use; with system sleep at never (pmset sleep 0) it sleeps as after the power key.
 //
 //   opd-sleepd [-g seconds] [-r seconds] [-a] [-n]
 //     -g  grace after the screen went off or after a wake with the screen still off (10)     -r  look again this often while something is busy (30)
@@ -14,6 +16,7 @@
 #include <IOKit/ps/IOPSKeys.h>
 #include <IOKit/ps/IOPowerSources.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <libproc.h>
 #include <signal.h>
@@ -46,6 +49,38 @@ static int screenWait(uint32_t seen, uint32_t ms, uint32_t *now) {
     uint32_t ask[2] = {seen, ms};
     size_t len = sizeof(*now);
     return sysctlbyname("kern.opd2515.screen_wait", now, &len, ask, sizeof(ask));
+}
+
+// Is the panel off because macOS turned its display off? 0 on a kernel that cannot tell.
+static int offForMac(void) {
+    int on = 0;
+    size_t len = sizeof(on);
+    return sysctlbyname("kern.opd2515.screen_off_for_mac", &on, &len, NULL, 0) == 0 && on == 1;
+}
+
+// Does macOS put the system to sleep by itself after its display went off? Its system sleep time for the power source in
+// use (pmset `sleep`, minutes; 0 = never), from powerd's active settings as opd-unlockd reads them. 0 when it cannot tell.
+static int macSleeps(void) {
+    static CFDictionaryRef (*copyPrefs)(void);
+    if (!copyPrefs) copyPrefs = (CFDictionaryRef (*)(void))dlsym(RTLD_DEFAULT, "IOPMCopyActivePMPreferences");
+    CFDictionaryRef prefs = copyPrefs ? copyPrefs() : NULL;
+    if (!prefs) return 0;
+    long minutes = 0;
+    CFTypeRef info = IOPSCopyPowerSourcesInfo();
+    CFStringRef source = info ? IOPSGetProvidingPowerSourceType(info) : NULL;
+    const void *profile = source ? CFDictionaryGetValue(prefs, source) : NULL;
+    const void *value = profile && CFGetTypeID(profile) == CFDictionaryGetTypeID() ?
+        CFDictionaryGetValue((CFDictionaryRef)profile, CFSTR("System Sleep Timer")) : NULL;
+    if (!value || CFGetTypeID(value) != CFNumberGetTypeID() || !CFNumberGetValue((CFNumberRef)value, kCFNumberLongType, &minutes))
+        minutes = 0;
+    if (info) CFRelease(info);
+    CFRelease(prefs);
+    return minutes > 0;
+}
+
+// Left to macOS: the panel is off for macOS's display, and macOS sleeps by itself.
+static int leftToMac(void) {
+    return offForMac() && macSleeps();
 }
 
 // Has the kernel's sleep driver said that it is ready? Without it IOPMSleepSystem would only be refused.
@@ -147,9 +182,19 @@ int main(int argc, char **argv) {
             if (screenWait(was, 0, &state) != 0 && errno != EINTR) { perror("screen_wait"); return 1; }
             continue;
         }
+        if (leftToMac()) {   // macOS's display sleep: macOS sleeps by itself as set in System Settings
+            say("leaves it to macOS", "macOS turned its display off");
+            if (screenWait(was, 0, &state) != 0 && errno != EINTR) { perror("screen_wait"); return 1; }
+            continue;
+        }
         for (uint32_t wait = grace; state == was;) {
             if (screenWait(was, wait * 1000u, &state) != 0 && errno != EINTR) { perror("screen_wait"); return 1; }
             if (state != was) break;
+            if (leftToMac()) {   // the kernel may publish it just after the change
+                say("leaves it to macOS", "macOS turned its display off");
+                if (screenWait(was, 0, &state) != 0 && errno != EINTR) { perror("screen_wait"); return 1; }
+                break;
+            }
             char who[224];
             wait = again;
             if (!kernelReady()) { say("stays awake", "the kernel has no deep sleep (kern.opd2515.sleep_status)"); continue; }
