@@ -603,6 +603,11 @@ static void testRepeaterChannels() {
     CHECK(pick(2).apid == 1 && !pick(2).writable());
     CHECK(pick(3).apid == 2 && pick(3).writable());
     CHECK(pick(5).apid == 3 && pick(5).writable());
+    const auto readOnly = findRepeaterChannel(true, 2u, [](uint32_t) { return 0x7fdu; },
+                                              [](uint32_t i) { return i == 0u ? 2u : 1u; });
+    CHECK(readOnly.apid == 0 && readOnly.owner == 2u && !readOnly.writable());
+    CHECK(findRepeaterChannel(true, 1u, [](uint32_t) { return 0xffffffffu; },
+                              [](uint32_t) { return 0u; }).apid == -1);
     CHECK(findRepeaterChannel(true, 4097, [](uint32_t i) { return i == 4096 ? 0x7fdu : 0u; },
                               [](uint32_t) { return 0u; }).apid == 4096);
     CHECK(findRepeaterChannel(false, 1, [](uint32_t) { return 0x7fd00u; },
