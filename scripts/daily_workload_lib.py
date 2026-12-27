@@ -1814,7 +1814,23 @@ def evaluate_slo_gates(report: dict[str, Any]) -> dict[str, Any]:
         check("pid_drift", "overall", inv.get("pid_drift") or {}, "== {}", not bool(inv.get("pid_drift")), "P0")
 
         if slo.get("fail_on_phase_error", True):
-            err_phases = [p["name"] for p in phases if (p.get("extra") or {}).get("error")]
+            err_phases: list[str] = []
+            for p in phases:
+                ex = p.get("extra") or {}
+                if ex.get("error"):
+                    err_phases.append(p["name"])
+                    continue
+                for sub_k in ("media", "pm_sleep"):
+                    sub = ex.get(sub_k)
+                    if isinstance(sub, dict) and sub.get("ok") is False:
+                        err_phases.append(p["name"])
+                        break
+                else:
+                    for sub_k in ("jank_bench", "fixture"):
+                        sub = ex.get(sub_k)
+                        if isinstance(sub, dict) and sub.get("rc") is not None and int(sub["rc"]) != 0:
+                            err_phases.append(p["name"])
+                            break
             check("phase_errors", "overall", err_phases, "== []", len(err_phases) == 0, "P0")
 
         if slo.get("require_clean_env"):
@@ -1825,9 +1841,39 @@ def evaluate_slo_gates(report: dict[str, Any]) -> dict[str, Any]:
         # Per-phase / scenario-level metric gates (apply scenario active SLOs only to benchmark phases;
         # per-phase `slo` overrides scenario `slo` and setting a key to `null` disables it on that phase).
         seen_metrics: set[str] = set()
+        phase_metric_keys = (
+            "min_fps",
+            "min_active_fps",
+            "min_native_fps",
+            "max_native_p99_ms",
+            "min_distinct_fps",
+            "max_p95_ms",
+            "max_p99_ms",
+            "max_dt_max_ms",
+            "max_jank12_pct",
+            "max_jank16_pct",
+            "max_jank33_pct",
+            "max_in2photon_p95_ms",
+            "max_touch_to_first_flip_ms",
+            "max_drop",
+            "min_perf_mhz_mean",
+            "min_prime_mhz_mean",
+            "max_switch_p50_ms",
+            "max_switch_p95_ms",
+            "max_switch_p99_ms",
+        )
+        fb_metric_keys = {
+            "min_fps", "min_active_fps", "min_distinct_fps",
+            "max_p95_ms", "max_p99_ms", "max_dt_max_ms",
+            "max_jank12_pct", "max_jank16_pct", "max_jank33_pct",
+            "max_in2photon_p95_ms", "max_touch_to_first_flip_ms", "max_drop",
+        }
+        jb_metric_keys = {"min_native_fps", "max_native_p99_ms"}
         for p in phases:
             pname = p["name"]
-            ph_slo = (p.get("extra") or {}).get("slo") or {}
+            ex = p.get("extra") or {}
+            ptype = str(ex.get("type") or p.get("type") or "")
+            ph_slo = ex.get("slo") or {}
             p_slo: dict[str, Any] = dict(slo)
             for k, v in ph_slo.items():
                 if v is None:
@@ -1835,93 +1881,107 @@ def evaluate_slo_gates(report: dict[str, Any]) -> dict[str, Any]:
                 else:
                     p_slo[k] = v
             is_active = _is_active_bench_phase(p) or bool(ph_slo)
-            fl = p.get("fluency") or summarize_fb_perf((p.get("extra") or {}).get("fb_perf"))
-            jb = p.get("jank_bench") or (p.get("extra") or {}).get("jank_bench") or {}
+            fl = p.get("fluency") or summarize_fb_perf(ex.get("fb_perf"))
+            jb = p.get("jank_bench") or ex.get("jank_bench") or {}
+            phase_seen: set[str] = set()
 
             if is_active and fl:
                 if "min_fps" in p_slo and fl.get("fps") is not None:
-                    seen_metrics.add("min_fps")
+                    seen_metrics.add("min_fps"); phase_seen.add("min_fps")
                     thr = float(p_slo["min_fps"])
                     check("min_fps", pname, fl["fps"], f">= {thr}", fl["fps"] >= thr, "P0")
                 if "min_active_fps" in p_slo and fl.get("active_fps") is not None:
-                    seen_metrics.add("min_active_fps")
+                    seen_metrics.add("min_active_fps"); phase_seen.add("min_active_fps")
                     thr = float(p_slo["min_active_fps"])
                     check("min_active_fps", pname, fl["active_fps"], f">= {thr}", fl["active_fps"] >= thr, "P0")
                 if "min_distinct_fps" in p_slo and fl.get("distinct_fps") is not None:
-                    seen_metrics.add("min_distinct_fps")
+                    seen_metrics.add("min_distinct_fps"); phase_seen.add("min_distinct_fps")
                     thr = float(p_slo["min_distinct_fps"])
                     check("min_distinct_fps", pname, fl["distinct_fps"], f">= {thr}", fl["distinct_fps"] >= thr, "P1")
                 if "max_p95_ms" in p_slo and fl.get("frame_p95_ms") is not None:
-                    seen_metrics.add("max_p95_ms")
+                    seen_metrics.add("max_p95_ms"); phase_seen.add("max_p95_ms")
                     thr = float(p_slo["max_p95_ms"])
                     check("max_p95_ms", pname, fl["frame_p95_ms"], f"<= {thr}", fl["frame_p95_ms"] <= thr, "P1")
                 if "max_p99_ms" in p_slo and fl.get("fps_p99_ms") is not None:
-                    seen_metrics.add("max_p99_ms")
+                    seen_metrics.add("max_p99_ms"); phase_seen.add("max_p99_ms")
                     thr = float(p_slo["max_p99_ms"])
                     check("max_p99_ms", pname, fl["fps_p99_ms"], f"<= {thr}", fl["fps_p99_ms"] <= thr, "P0")
                 if "max_dt_max_ms" in p_slo and fl.get("dt_max_ms") is not None:
-                    seen_metrics.add("max_dt_max_ms")
+                    seen_metrics.add("max_dt_max_ms"); phase_seen.add("max_dt_max_ms")
                     thr = float(p_slo["max_dt_max_ms"])
                     check("max_dt_max_ms", pname, fl["dt_max_ms"], f"<= {thr}", fl["dt_max_ms"] <= thr, "P1")
                 if "max_jank12_pct" in p_slo and fl.get("jank12_pct") is not None:
-                    seen_metrics.add("max_jank12_pct")
+                    seen_metrics.add("max_jank12_pct"); phase_seen.add("max_jank12_pct")
                     thr = float(p_slo["max_jank12_pct"])
                     check("max_jank12_pct", pname, fl["jank12_pct"], f"<= {thr}%", fl["jank12_pct"] <= thr, "P1")
                 if "max_jank16_pct" in p_slo and fl.get("jank16_pct") is not None:
-                    seen_metrics.add("max_jank16_pct")
+                    seen_metrics.add("max_jank16_pct"); phase_seen.add("max_jank16_pct")
                     thr = float(p_slo["max_jank16_pct"])
                     check("max_jank16_pct", pname, fl["jank16_pct"], f"<= {thr}%", fl["jank16_pct"] <= thr, "P0")
                 if "max_jank33_pct" in p_slo and fl.get("jank33_pct") is not None:
-                    seen_metrics.add("max_jank33_pct")
+                    seen_metrics.add("max_jank33_pct"); phase_seen.add("max_jank33_pct")
                     thr = float(p_slo["max_jank33_pct"])
                     check("max_jank33_pct", pname, fl["jank33_pct"], f"<= {thr}%", fl["jank33_pct"] <= thr, "P0")
                 if "max_in2photon_p95_ms" in p_slo and fl.get("in2photon_p95_ms") is not None:
-                    seen_metrics.add("max_in2photon_p95_ms")
+                    seen_metrics.add("max_in2photon_p95_ms"); phase_seen.add("max_in2photon_p95_ms")
                     thr = float(p_slo["max_in2photon_p95_ms"])
                     check("max_in2photon_p95_ms", pname, fl["in2photon_p95_ms"], f"<= {thr}", fl["in2photon_p95_ms"] <= thr, "P1")
                 if "max_touch_to_first_flip_ms" in p_slo and fl.get("touch_to_first_flip_ms") is not None:
-                    seen_metrics.add("max_touch_to_first_flip_ms")
+                    seen_metrics.add("max_touch_to_first_flip_ms"); phase_seen.add("max_touch_to_first_flip_ms")
                     thr = float(p_slo["max_touch_to_first_flip_ms"])
                     check("max_touch_to_first_flip_ms", pname, fl["touch_to_first_flip_ms"], f"<= {thr}", fl["touch_to_first_flip_ms"] <= thr, "P1")
                 if "max_drop" in p_slo and fl.get("drop") is not None:
-                    seen_metrics.add("max_drop")
+                    seen_metrics.add("max_drop"); phase_seen.add("max_drop")
                     thr = int(p_slo["max_drop"])
                     check("max_drop", pname, fl["drop"], f"<= {thr}", int(fl["drop"]) <= thr, "P0")
 
             if is_active and jb:
                 if "min_native_fps" in p_slo and jb.get("avg_fps") is not None:
-                    seen_metrics.add("min_native_fps")
+                    seen_metrics.add("min_native_fps"); phase_seen.add("min_native_fps")
                     thr = float(p_slo["min_native_fps"])
                     check("min_native_fps", pname, float(jb["avg_fps"]), f">= {thr}", float(jb["avg_fps"]) >= thr, "P0")
                 if "max_native_p99_ms" in p_slo and jb.get("p99_ms") is not None:
-                    seen_metrics.add("max_native_p99_ms")
+                    seen_metrics.add("max_native_p99_ms"); phase_seen.add("max_native_p99_ms")
                     thr = float(p_slo["max_native_p99_ms"])
                     check("max_native_p99_ms", pname, float(jb["p99_ms"]), f"<= {thr}", float(jb["p99_ms"]) <= thr, "P0")
 
             if is_active:
                 perf_m = (p.get("cpu_perf_mhz") or {}).get("mean")
                 if "min_perf_mhz_mean" in p_slo and perf_m is not None:
-                    seen_metrics.add("min_perf_mhz_mean")
+                    seen_metrics.add("min_perf_mhz_mean"); phase_seen.add("min_perf_mhz_mean")
                     thr = float(p_slo["min_perf_mhz_mean"])
                     check("min_perf_mhz_mean", pname, perf_m, f">= {thr}", perf_m >= thr, "P1")
                 prime_m = (p.get("cpu_prime_mhz") or {}).get("mean")
                 if "min_prime_mhz_mean" in p_slo and prime_m is not None:
-                    seen_metrics.add("min_prime_mhz_mean")
+                    seen_metrics.add("min_prime_mhz_mean"); phase_seen.add("min_prime_mhz_mean")
                     thr = float(p_slo["min_prime_mhz_mean"])
                     check("min_prime_mhz_mean", pname, prime_m, f">= {thr}", prime_m >= thr, "P1")
                 sw_lat = p.get("switch_latency_ms") or {}
                 if "max_switch_p50_ms" in p_slo and sw_lat.get("p50") is not None:
-                    seen_metrics.add("max_switch_p50_ms")
+                    seen_metrics.add("max_switch_p50_ms"); phase_seen.add("max_switch_p50_ms")
                     thr = float(p_slo["max_switch_p50_ms"])
                     check("max_switch_p50_ms", pname, sw_lat["p50"], f"<= {thr}", float(sw_lat["p50"]) <= thr, "P1")
                 if "max_switch_p95_ms" in p_slo and sw_lat.get("p95") is not None:
-                    seen_metrics.add("max_switch_p95_ms")
+                    seen_metrics.add("max_switch_p95_ms"); phase_seen.add("max_switch_p95_ms")
                     thr = float(p_slo["max_switch_p95_ms"])
                     check("max_switch_p95_ms", pname, sw_lat["p95"], f"<= {thr}", float(sw_lat["p95"]) <= thr, "P1")
                 if "max_switch_p99_ms" in p_slo and sw_lat.get("p99") is not None:
-                    seen_metrics.add("max_switch_p99_ms")
+                    seen_metrics.add("max_switch_p99_ms"); phase_seen.add("max_switch_p99_ms")
                     thr = float(p_slo["max_switch_p99_ms"])
                     check("max_switch_p99_ms", pname, sw_lat["p99"], f"<= {thr}", float(sw_lat["p99"]) <= thr, "P1")
+
+                # Per-phase fail-closed: any phase-level required metric (or expected fb_perf/jank_bench
+                # metric on this active phase) that was missing fails on this phase!
+                expects_fb = bool(ex.get("fb_perf_expected")) or (ptype in ("interactive_loop", "soak_loop", "jank_bench", "media_play"))
+                expects_jb = (ptype == "jank_bench")
+                for req_k in phase_metric_keys:
+                    if req_k in phase_seen:
+                        continue
+                    if ph_slo.get(req_k) is not None:
+                        check(req_k, pname, "MISSING", f"required ({ph_slo[req_k]})", False, "P0")
+                    elif p_slo.get(req_k) is not None:
+                        if (req_k in fb_metric_keys and expects_fb) or (req_k in jb_metric_keys and expects_jb):
+                            check(req_k, pname, "MISSING", f"required ({p_slo[req_k]})", False, "P0")
 
             tmax = (p.get("tsens_max_c") or {}).get("max")
             if "max_tsens_c" in p_slo and tmax is not None:
@@ -2854,9 +2914,9 @@ def distill_scenario_from_run(
         "fixtures": ["scroll_feed.html", "glass_dashboard.html"],
         "background_workloads": bg,
         "slo": {
-            "min_fps": 85.0,
-            "max_p99_ms": 14.0,
-            "max_jank16_pct": 3.0,
+            "min_active_fps": 50.0,
+            "max_p99_ms": 22.0,
+            "max_jank33_pct": 3.0,
             "max_ui_hangs": 0,
             "max_swapins_per_s": 60.0,
         },

@@ -45,7 +45,7 @@
       "fb_perf": true,
       "sys_trace_ms": 100,
       "touch_actions": [
-        {"op": "tap", "x": 0.5, "y": 0.5},
+        {"op": "tap", "x": 0.5, "y": 0.5, "norm": true},
         {"op": "sleep", "ms": 900}
       ]
     },

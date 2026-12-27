@@ -1655,6 +1655,7 @@ def gate_c_host_unit_test(
                 dw_test,
                 [
                     ROOT / "scripts/daily_workload.py",
+                    ROOT / "scripts/daily_workload_assets.py",
                     ROOT / "scripts/daily_workload_lib.py",
                     ROOT / "scripts/daily_workload_report.py",
                     ROOT / "scripts/pad_ui.py",

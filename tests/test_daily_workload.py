@@ -1163,12 +1163,17 @@ class DailyWorkloadTests(unittest.TestCase):
             self.assertEqual(fm_fast["bundle_id"], "com.apple.Notes")
             self.assertNotIn("osascript", seen_scripts[0])
 
-            # 2. Safari Saved State cleanup issues defaults + rm -rf Saved Application State + LastSession.plist
+            # 2. Safari cleanup defaults to non-destructive window close (preserves LastSession.plist & defaults),
+            #    and only removes Saved Application State / LastSession.plist on opt-in reset_session=True.
             cmds: list[str] = []
             ctx.ssh = lambda cmd, timeout=15.0: (cmds.append(cmd) or (0, "", ""))  # type: ignore[method-assign]
             dw_mod._clean_safari_state(ctx)
-            self.assertIn("Saved Application State/com.apple.Safari.savedState", cmds[0])
-            self.assertIn("LastSession.plist", cmds[0])
+            self.assertIn("close every window", cmds[0])
+            self.assertNotIn("LastSession.plist", cmds[0])
+            self.assertNotIn("defaults write", cmds[0])
+            dw_mod._clean_safari_state(ctx, reset_session=True)
+            self.assertIn("Saved Application State/com.apple.Safari.savedState", cmds[1])
+            self.assertIn("LastSession.plist", cmds[1])
 
             # 3. Dynamic mem_hog sizing targets 84% of physical RAM safely
             fake_mem = (
@@ -1232,6 +1237,225 @@ class DailyWorkloadTests(unittest.TestCase):
             self.assertGreater(len(sc["phases"]), 0, sc_name)
         s5_short = load_scenario(SCRIPTS_DIR / "scenarios" / "v2_s5_media_soak_sleep.json", {"soak_duration_s": "120", "soak_slice_s": "60"})
         self.assertEqual(s5_short["soak_slice_s"], 60)
+
+    def test_cold_diff_regressions_slo_percentiles_abba_cleanup_and_scenarios(self) -> None:
+        import argparse
+        import subprocess
+        import threading
+        import daily_workload as dw_mod
+        import pad_ui as pad_ui_mod
+        from unittest import mock
+
+        # 0. OPEN-5: PadUI.measure_app_switch generates valid Perl (no Python fork_exec EBADF) and parses timed_out
+        pui = pad_ui_mod.PadUI.__new__(pad_ui_mod.PadUI)
+        captured_cmd: list[str] = []
+        pui._ssh_check = lambda cmd, timeout=10.0, desc="": (  # type: ignore[method-assign]
+            captured_cmd.append(cmd) or '{"ok":false,"timed_out":true,"switch_ms":6001.0,"open_ms":50.0,"confirm_ms":5951.0,"app":"Finder","bundle_id":"com.apple.finder"}\n'
+        )
+        sw_out = pui.measure_app_switch("Safari", bundle_id="com.apple.Safari", timeout_s=6.0)
+        self.assertFalse(sw_out["ok"])
+        self.assertTrue(sw_out["timed_out"])
+        self.assertIn("/usr/bin/perl -e", captured_cmd[0])
+        self.assertNotIn("python3", captured_cmd[0])
+        # Verify the generated Perl snippet passes `perl -c` syntax check on host
+        import shlex as _shlex
+        argv = _shlex.split(captured_cmd[0])
+        perl_src = argv[2]
+        cp = subprocess.run(["/usr/bin/perl", "-c", "-e", perl_src], capture_output=True, text=True)
+        self.assertEqual(cp.returncode, 0, cp.stderr)
+
+        # 1. OPEN-1: Phase ok=False / non-zero rc / per-phase missing metric MUST fail SLO!
+        s5_bad_report = {
+            "meta": {
+                "slo": {"max_ui_hangs": 0},
+                "invariants": {"ok": True, "smmu_err_delta": 0, "new_ips": 0, "pid_drift": {}},
+            },
+            "phases": [
+                summarize_phase("s5_media", [], {"type": "media_play", "media": {"ok": False, "error": "ffmpeg failed"}}),
+                summarize_phase("s5_sleep", [], {"type": "pm_sleep_resume", "pm_sleep": {"ok": False, "wake_ok": False, "ssh_ok": False}}),
+                summarize_phase(
+                    "s5_post_wake",
+                    [],
+                    {
+                        "type": "jank_bench",
+                        "fb_perf_expected": True,
+                        "slo": {"min_native_fps": 95.0, "min_active_fps": 95.0},
+                        "jank_bench": {"scenario": "scroll_list", "rc": 127},
+                    },
+                ),
+            ],
+        }
+        s5_res = evaluate_slo_gates(s5_bad_report)
+        self.assertFalse(s5_res["passed"])
+        chk = {(c["name"], c["phase"]): c for c in s5_res["checks"]}
+        self.assertFalse(chk[("phase_errors", "overall")]["passed"])
+        self.assertEqual(set(chk[("phase_errors", "overall")]["actual"]), {"s5_media", "s5_sleep", "s5_post_wake"})
+        self.assertEqual(chk[("min_native_fps", "s5_post_wake")]["actual"], "MISSING")
+        self.assertEqual(chk[("min_active_fps", "s5_post_wake")]["actual"], "MISSING")
+
+        # 2. D2: Nearest-rank percentiles for n=2 and n=20 (slowest 5000ms spike MUST hit P99!)
+        with tempfile.TemporaryDirectory() as td:
+            def _run_switch_latencies(vals: list[float]) -> dict:
+                it = iter(vals)
+                class _Pad:
+                    def measure_app_switch(self, app, bundle_id=None, timeout_s=6.0):
+                        return {"ok": True, "timed_out": False, "switch_ms": next(it)}
+                ctx = dw_mod.HarnessContext(
+                    out_dir=Path(td), target="macos@fe80::1%en0", is_ipv6=True,
+                    pad=_Pad(), with_serial=False, sample_on_spike=False, log_on_spike=False,  # type: ignore[arg-type]
+                )
+                return dw_mod._exec_interactive_loop(
+                    ctx, _Pad(),  # type: ignore[arg-type]
+                    {"iterations": len(vals), "hang_check": False, "switch_apps": ["Safari"]},
+                    threading.Event(),
+                )
+
+            r2 = _run_switch_latencies([100.0, 900.0])["switch_latency_ms"]
+            self.assertEqual(r2["p95"], 900.0)
+            self.assertEqual(r2["p99"], 900.0)
+            r20 = _run_switch_latencies([100.0] * 18 + [250.0, 5000.0])["switch_latency_ms"]
+            self.assertEqual(r20["p95"], 250.0)
+            self.assertEqual(r20["p99"], 5000.0)
+
+            # 3. OPEN-5: measure_app_switch exception falls back to polling (0 ui_hangs),
+            #    while genuine timed_out=True counts as 1 ui_hang.
+            class _ErrFallbackPad:
+                def __init__(self) -> None:
+                    self.opened: list[str] = []
+                def measure_app_switch(self, app, bundle_id=None, timeout_s=6.0):
+                    raise RuntimeError("SSH EBADF glitch")
+                def open_target(self, app, as_app=True):
+                    self.opened.append(app)
+                def frontmost(self, include_window=False):
+                    return {"app": "Safari", "bundle_id": "com.apple.Safari"}
+
+            efp = _ErrFallbackPad()
+            ctx_ef = dw_mod.HarnessContext(
+                out_dir=Path(td), target="macos@fe80::1%en0", is_ipv6=True,
+                pad=efp, with_serial=False, sample_on_spike=False, log_on_spike=False,  # type: ignore[arg-type]
+            )
+            res_ef = dw_mod._exec_interactive_loop(
+                ctx_ef, efp,  # type: ignore[arg-type]
+                {"iterations": 2, "hang_check": False, "switch_apps": ["Safari"]},
+                threading.Event(),
+            )
+            self.assertEqual(res_ef["ui_hangs"], 0)
+            self.assertEqual(len(efp.opened), 2)
+
+            class _TimeoutPad:
+                def measure_app_switch(self, app, bundle_id=None, timeout_s=6.0):
+                    return {"ok": False, "timed_out": True, "switch_ms": 6000.0}
+
+            res_to = dw_mod._exec_interactive_loop(
+                ctx_ef, _TimeoutPad(),  # type: ignore[arg-type]
+                {"iterations": 1, "hang_check": False, "switch_apps": ["Safari"]},
+                threading.Event(),
+            )
+            self.assertEqual(res_to["ui_hangs"], 1)
+
+            # 4. OPEN-6 + D3: stop_all retains `started` on rc=255/exception and succeeds on retry;
+            #    worker commands include finite TTL and zsh-safe `/bin/sh -c` cleanup.
+            ssh_results = iter([(255, "", "ssh closed"), (0, "", "")])
+            seen_cmds: list[str] = []
+            ctx_bg = dw_mod.HarnessContext(
+                out_dir=Path(td), target="macos@fe80::1%en0", is_ipv6=True,
+                pad=None, with_serial=False, sample_on_spike=False, log_on_spike=False,
+            )
+            ctx_bg.ssh = lambda cmd, timeout=10.0: (seen_cmds.append(cmd) or next(ssh_results))  # type: ignore[method-assign]
+            mgr = dw_mod.BackgroundWorkloadManager(ctx_bg, scope="t6")
+            cpu_cmd = mgr._build_stressor_cmd({"type": "cpu_pulse", "workers": 1})
+            self.assertIn("$dl=time()+", cpu_cmd)
+            mgr.started.append({"type": "cpu_pulse"})
+            ok1 = mgr.stop_all(retries=1)
+            self.assertFalse(ok1)
+            self.assertEqual(len(mgr.started), 1)
+            self.assertIn("/bin/sh -c", seen_cmds[0])
+            ok2 = mgr.stop_all(retries=1)
+            self.assertTrue(ok2)
+            self.assertEqual(len(mgr.started), 0)
+
+            # 5. D3: Unreadable thermal sensors & failed `ps` MUST NOT pass gates!
+            ctx_fail = dw_mod.HarnessContext(
+                out_dir=Path(td), target="macos@fe80::1%en0", is_ipv6=True,
+                pad=None, with_serial=False, sample_on_spike=False, log_on_spike=False,
+            )
+            ctx_fail.ssh = lambda cmd, timeout=10.0: (1, "", "err")  # type: ignore[method-assign]
+            stop_now = threading.Event()
+            with mock.patch.object(dw_mod, "_sleep_interruptible", side_effect=lambda _s, ev: ev.set()):
+                cool = dw_mod.wait_for_thermal_cooldown(ctx_fail, 34.0, 54.0, 10.0, stop_now)
+            self.assertFalse(cool["passed"])
+            self.assertEqual(cool.get("reason"), "sensors_unreadable")
+            bg_fail = dw_mod.wait_for_quiet_background(ctx_fail, 0.0, threading.Event())
+            self.assertFalse(bg_fail["clean"])
+
+            # 6. OPEN-3 & OPEN-4: ABBA rejects one-sided --b-cmd AND rejects BUSY(75) with stale report.json!
+            abba_ns = argparse.Namespace(
+                scenario="l1_fluency_micro", a_name="A", b_name="B", a_cmd="", b_cmd="ssh:echo b",
+                pairs=2, tag="t_onesided", out_dir=td, allow_diff_key=[], no_serial=True,
+                host="macos@fe80::1%en0", no_lease=True, lease_wait=5.0, strict=False,
+            )
+            self.assertEqual(dw_mod.cmd_abba(abba_ns), 2)
+
+            stale_dir = Path(td) / "t_stale" / "01_A_A"
+            stale_dir.mkdir(parents=True, exist_ok=True)
+            (stale_dir / "report.json").write_text('{"meta":{"tag":"old"}}\n', encoding="utf-8")
+            abba_stale = argparse.Namespace(
+                scenario="l1_fluency_micro", a_name="A", b_name="B", a_cmd="ssh:echo a", b_cmd="ssh:echo b",
+                pairs=1, tag="t_stale", out_dir=td, allow_diff_key=[], no_serial=True,
+                host="macos@fe80::1%en0", no_lease=True, lease_wait=5.0, strict=False,
+            )
+            with mock.patch.object(dw_mod, "_apply_variant_cmd"), mock.patch.object(dw_mod, "cmd_run_or_watch", return_value=dw_mod.EXIT_BUSY):
+                self.assertEqual(dw_mod.cmd_abba(abba_stale), dw_mod.EXIT_BUSY)
+                self.assertFalse((stale_dir / "report.json").exists())
+
+        # 7. OPEN-2 + D4: Every built-in scenario JSON with 0<coord<=1 MUST set norm=True,
+        #    and 60Hz Safari soak scenarios must not demand >60 fps wall-clock min_fps.
+        for sc_file in sorted((SCRIPTS_DIR / "scenarios").glob("*.json")):
+            sc_data = json.loads(sc_file.read_text(encoding="utf-8"))
+            for ph in sc_data.get("phases") or []:
+                for act_list_key in ("actions", "touch_actions"):
+                    for act in ph.get(act_list_key) or []:
+                        if act.get("op") in ("tap", "double_tap", "long_press"):
+                            x, y = act.get("x"), act.get("y")
+                            if isinstance(x, (int, float)) and isinstance(y, (int, float)) and (0 < x <= 1.0 and 0 < y <= 1.0):
+                                self.assertTrue(act.get("norm") is True, f"{sc_file.name}: {act} missing norm=true")
+            if sc_file.name.startswith("l3_thermal_soak_"):
+                slo_d = sc_data.get("slo") or {}
+                self.assertNotIn("min_fps", slo_d)
+                self.assertLessEqual(float(slo_d.get("min_active_fps", 0.0)), 60.0)
+
+        # 8. OPEN-8: `watch` Ctrl-C interrupt returns 0 when invariants are clean (not 130).
+        with tempfile.TemporaryDirectory() as td:
+            watch_ns = argparse.Namespace(
+                duration=0.0, with_serial=False, batt_suspend=False,
+                tag="w_ctrlc", out_dir=td, host="macos@fe80::1%en0",
+                interval=2, top_n=5, lease_wait=5.0, no_lease=True,
+                temp_warn=72.0, temp_ramp=8.0, spike_cooldown=30.0,
+                no_flight_recorder=True, no_sample=True, no_oslog=True,
+                batt_suspend_sec=120, batt_suspend_renew_s=85.0, batt_settle_s=1.0,
+                lightweight=True, force_flight_recorder=False, wait_cool=None,
+                cool_timeout=10.0, wait_quiet_bg=0.0, reset_safari_state=False,
+                quiet=True, verbose=False,
+            )
+            class _FakeCollector:
+                def __init__(self, *a, **kw):
+                    self.ticks = []
+                    self.error = None
+                def set_phase(self, _p): pass
+                def start(self): pass
+                def stop(self): pass
+
+            def _trigger_sig(_s, ev):
+                ev.set()
+
+            with mock.patch.object(dw_mod, "resolve_ssh_target", return_value=("macos@fe80::1%en0", True)), \
+                 mock.patch.object(dw_mod, "StreamCollector", _FakeCollector), \
+                 mock.patch.object(dw_mod.HarnessContext, "capture_user_checkpoint", return_value={"klog_head": 0, "pids": {}, "ips": []}), \
+                 mock.patch.object(dw_mod.HarnessContext, "capture_kernel_checkpoint", return_value={}), \
+                 mock.patch.object(dw_mod.HarnessContext, "close"), \
+                 mock.patch.object(dw_mod, "_sleep_interruptible", side_effect=_trigger_sig):
+                rc_w = dw_mod.cmd_run_or_watch(watch_ns, "watch")
+            self.assertEqual(rc_w, 0)
 
 
 if __name__ == "__main__":

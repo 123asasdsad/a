@@ -1948,33 +1948,37 @@ class PadUI:
     ) -> dict[str, Any]:
         """Measure true on-device `open -a` -> `lsappinfo` frontmost confirmation latency (ms).
 
-        Runs inside a single on-device Python invocation to eliminate host SSH round-trip
-        and `osascript System Events` (~228ms) harness distortion, aligning 1:1 with Android
-        on-device `am start` timing.
+        Runs inside a single on-device `/usr/bin/perl` invocation (avoiding Python 3.9's
+        `fork_exec` EBADF hazard on macOS 27.3 and eliminating host SSH + `osascript`
+        harness overhead) and distinguishes confirmed timeouts (`timed_out=True`) from
+        SSH/command failures (raises `PadUIError`).
         """
-        py = (
-            "import json, re, subprocess, sys, time\n"
-            "app, bid, dl_s = sys.argv[1], sys.argv[2], float(sys.argv[3])\n"
-            "t0 = time.monotonic()\n"
-            "subprocess.run(['/usr/bin/open', '-a', app], check=False)\n"
-            "t1 = time.monotonic()\n"
-            "matched = False; got_app = None; got_bid = None\n"
-            "deadline = t0 + dl_s\n"
-            "while time.monotonic() < deadline:\n"
-            "  front = subprocess.run(['/usr/bin/lsappinfo', 'front'], capture_output=True, text=True).stdout.strip()\n"
-            "  info = subprocess.run(['/usr/bin/lsappinfo', 'info', front], capture_output=True, text=True).stdout if front else ''\n"
-            "  mb = re.search(r'(?:\"CFBundleIdentifier\"|bundleID)\\s*=\\s*\"([^\"]*)\"', info)\n"
-            "  mn = re.search(r'\"LSDisplayName\"\\s*=\\s*\"([^\"]*)\"', info) or re.search(r'^\\s*\"([^\"]+)\"\\s+ASN:', info, re.M)\n"
-            "  got_bid = mb.group(1) if mb else None\n"
-            "  got_app = mn.group(1) if mn else None\n"
-            "  if (bid and got_bid and got_bid.lower() == bid.lower()) or (got_app and app.lower() in got_app.lower()):\n"
-            "    matched = True; break\n"
-            "  time.sleep(0.01)\n"
-            "t2 = time.monotonic()\n"
-            "print(json.dumps({'ok': matched, 'switch_ms': round((t2-t0)*1000.0, 1), 'open_ms': round((t1-t0)*1000.0, 1), 'confirm_ms': round((t2-t1)*1000.0, 1), 'app': got_app, 'bundle_id': got_bid}))\n"
+        perl = (
+            "use Time::HiRes qw(time sleep);\n"
+            "my ($app, $bid, $dl_s) = @ARGV;\n"
+            "my $t0 = time();\n"
+            "system('/usr/bin/open', '-a', $app);\n"
+            "my $t1 = time();\n"
+            "my ($matched, $got_app, $got_bid) = (0, '', '');\n"
+            "my $dl = $t0 + $dl_s;\n"
+            "while (time() < $dl) {\n"
+            "  my $front = `/usr/bin/lsappinfo front 2>/dev/null`; chomp($front);\n"
+            "  my $info = $front ne '' ? `/usr/bin/lsappinfo info \"$front\" 2>/dev/null` : '';\n"
+            "  $got_bid = ($info =~ /(?:\"CFBundleIdentifier\"|bundleID)\\s*=\\s*\"([^\"]*)\"/) ? $1 : '';\n"
+            "  $got_app = ($info =~ /\"LSDisplayName\"\\s*=\\s*\"([^\"]*)\"/ || $info =~ /^\\s*\"([^\"]+)\"\\s+ASN:/m) ? $1 : '';\n"
+            "  if (($bid ne '' && $got_bid ne '' && lc($got_bid) eq lc($bid)) || ($got_app ne '' && index(lc($got_app), lc($app)) >= 0)) {\n"
+            "    $matched = 1; last;\n"
+            "  }\n"
+            "  sleep(0.01);\n"
+            "}\n"
+            "my $t2 = time();\n"
+            "for ($got_app, $got_bid) { s/\\\\/\\\\\\\\/g; s/\"/\\\\\"/g; s/[\\r\\n]/ /g; }\n"
+            "printf('{\"ok\":%s,\"timed_out\":%s,\"switch_ms\":%.1f,\"open_ms\":%.1f,\"confirm_ms\":%.1f,\"app\":\"%s\",\"bundle_id\":\"%s\"}\n',\n"
+            "  $matched ? 'true' : 'false', $matched ? 'false' : 'true',\n"
+            "  ($t2-$t0)*1000.0, ($t1-$t0)*1000.0, ($t2-$t1)*1000.0, $got_app, $got_bid);\n"
         )
         cmd = (
-            f"python3 -c {shlex.quote(py)} "
+            f"/usr/bin/perl -e {shlex.quote(perl)} -- "
             f"{shlex.quote(app)} {shlex.quote(bundle_id or '')} {timeout_s:.2f}"
         )
         out = self._ssh_check(cmd, timeout=timeout_s + 5.0, desc=f"measure_app_switch:{app}")
@@ -1982,7 +1986,7 @@ class PadUI:
             s = line.strip()
             if s.startswith("{") and s.endswith("}"):
                 return json.loads(s)
-        return {"ok": False, "switch_ms": None, "app": None, "bundle_id": None}
+        raise PadUIError(f"measure_app_switch:{app} returned unparseable output: {out.strip()[:120]}")
 
     def agent_snap(self) -> dict[str, Any]:
         """Run `opd-agent snap` (or lightweight inline fallback) for daemon PIDs & .ips count."""

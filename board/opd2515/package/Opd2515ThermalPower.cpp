@@ -513,7 +513,7 @@ struct Stage7GovState {
     volatile uint32_t freqGovOn;     // 1 = dynamic CPU frequency scaling active
     volatile uint32_t thermGovOn;    // 1 = thermal ceiling + shell gears + shutdown guard active
     volatile uint32_t turboOn;       // 1 = Prime 3.53-3.80 GHz boost allowed
-    volatile uint32_t burstOn;       // M2-A hot-toggle (`freq burst on|off`, default 0): dual-loop 3.1-3.8GHz burst + G0 render floor
+    volatile uint32_t burstOn;       // M2-A hot-toggle (`freq burst on|off`, default 1): dual-loop 3.1-3.8GHz burst + G0 render floor
     volatile uint32_t wakeResyncReq; // M2-P0: force hardware SCMI + idle-tick reconciliation after sleep/wake or manual set
     volatile uint8_t  profile;       // 0=balanced, 1=perf, 2=legacy (Wave 1 T1.1)
     volatile uint32_t profileGen;    // incremented atomically on profile switch; consumed by govTickOnce & gpuDcvsTick
@@ -569,7 +569,7 @@ struct DdrBcmState {
     uint32_t          mc4Addr, mc4Unit, mc4Width;
     uint32_t          sh5Addr, sh5Unit, sh5Width;
     volatile uint32_t autoOn;
-    volatile uint32_t multiTierOn;         // M2-B hot-toggle (`ddr multitier on|off`, default 0): 4-tier 4.8/9.6/12.8/16.5G
+    volatile uint32_t multiTierOn;         // M2-B hot-toggle (`ddr multitier on|off`, default 1): 4-tier 4.8/9.6/12.8/16.5G
     volatile uint32_t pendingOffDownshift; // set on auto=0 so govTickOnce releases 16.5G -> 4.8G race-free
     volatile uint32_t downshifting;        // Dekker SEQ_CST guard against concurrent UFS pre-read boost
     volatile uint32_t acvAutoMask;         // optional ACV one-hot bitmask paired with 16.5G (0=off, 0x4=BIT2, 0x8=APPS)
@@ -812,10 +812,8 @@ static void govTickDdrAuto(uint32_t busiestPerf, uint32_t busiestPrime, uint32_t
         ddrMultiTierSyncState(kDdrMtCfg, gDdr.autoSt, curKbps);
         __atomic_store_n(&gDdr.state, gDdr.autoSt.state, __ATOMIC_RELEASE);
     } else {
-        // If multiTier was just toggled off while sitting at 9.6/12.8G, map >lowKbps to high
-        // so binary mode cleanly cools back to 4.8G after 480ms idle.
-        ddrAutoSyncState(kDdrCpuCfg, gDdr.autoSt,
-                         (curKbps > kDdrCpuCfg.lowKbps) ? kDdrCpuCfg.highKbps : curKbps);
+        // Intermediate 9.6/12.8G maps to state=2 so heavy/UFS load upshifts to 16.5G and idle cools to 4.8G.
+        ddrAutoSyncState(kDdrCpuCfg, gDdr.autoSt, curKbps);
         __atomic_store_n(&gDdr.state, gDdr.autoSt.state, __ATOMIC_RELEASE);
     }
     const uint64_t ufsOps = sm8845_ufs_get_io_ops();
@@ -827,7 +825,7 @@ static void govTickDdrAuto(uint32_t busiestPerf, uint32_t busiestPrime, uint32_t
     const uint32_t targetKbps = multiTier
         ? ddrAutoStepMultiTier(kDdrMtCfg, gDdr.autoSt,
                                busiestPerf, busiestPrime, sumBusyPm, gt.busyPct,
-                               uiActive, ufsActive, burstActive || inputActive || memHigh)
+                               uiActive, ufsActive, burstActive || inputActive, memHigh)
         : ddrAutoStepCpuOnly(kDdrCpuCfg, gDdr.autoSt,
                              busiestPerf, busiestPrime, sumBusyPm, gt.busyPct,
                              uiActive, ufsActive, inputActive || memHigh);
@@ -1172,6 +1170,9 @@ static void govTickOnce() {
                 const int32_t shellDeci = selectChassisShellTempDeciC(
                     ntcWanted, (ntcMask & 1u) != 0u, bDeci, (ntcMask & 2u) != 0u, oDeci,
                     batOk, bt.batCentiC, &usedNtc);
+                const int32_t chargeShellDeci = selectChargeShellTempDeciC(
+                    ntcWanted, (ntcMask & 1u) != 0u, bDeci, (ntcMask & 2u) != 0u, oDeci,
+                    batOk, bt.batCentiC);
                 if (shellDeci > kTsensInvalidDeciC) {
                     gGov.lastShellDeciC = shellDeci;
                     __atomic_store_n(&gGov.lastShellUsedNtc, usedNtc ? 1u : 0u, __ATOMIC_RELEASE);
@@ -1179,7 +1180,9 @@ static void govTickOnce() {
                     const int8_t sg = static_cast<int8_t>(shellGearStep(gGov.shellGear, effShellDeci));
                     gGov.shellGear = sg;
                     __atomic_store_n(&gGov.shellPressure, shellGearPressure(sg), __ATOMIC_RELEASE);
-                    gGov.charge.stepCase(shellDeci);
+                }
+                if (chargeShellDeci > kTsensInvalidDeciC) {
+                    gGov.charge.stepCase(chargeShellDeci);
                 }
                 if (batOk) {
                     const uint8_t batSd = gGov.shutdown.stepBattery(bt.batCentiC, true);
@@ -1262,8 +1265,9 @@ static void govTickOnce() {
         const uint32_t diskKhz = gDiskFloor.step(static_cast<uint32_t>(sm8845_ufs_get_io_ops()), tickMs, gTuneDisk);
         const bool lowest = gGov.shutdown.latchedReason != 0u || blindNow != ThermalBlind::kSees;
 
-        // M2-A Fast-loop elastic burst (1-2s window at die < 95C && shell < 41C) + G0 continuous-render floor
-        static constexpr InteractiveBurstConfig kBurstCfg = {};
+        // M2-A Fast-loop elastic burst (1-2s window at die < policy limit && shell < 41C) + G0 continuous-render floor
+        InteractiveBurstConfig burstCfg = {};
+        burstCfg.maxDieDeciC = interactiveBurstMaxDieDeciC(pol, gTuneDieC);
         const bool hardCapTripped = (gGov.tcap[0].capIdx < gGov.tcap[0].ceilFloorIdx) ||
                                     (gGov.tcap[1].capIdx < gGov.tcap[1].ceilFloorIdx);
         const uint32_t renderFloorKhz = activeRenderFloorKhz(
@@ -1274,7 +1278,7 @@ static void govTickOnce() {
         const bool burstTrig = inputActive ||
                                (renderFloorKhz != 0u && (busiest[0] >= 700u || busiest[1] >= 700u));
         const bool burstDem  = (busiest[0] >= 550u || busiest[1] >= 550u || sumBusyPm >= 1200u);
-        burstActive = interactiveBurstStep(kBurstCfg, gGov.burstSt, tickMs,
+        burstActive = interactiveBurstStep(burstCfg, gGov.burstSt, tickMs,
                                            burstEn && gPowerMode != kPowerSaver,
                                            off || pacedOff, lowest,
                                            ts.overallMaxDeciC, gGov.lastShellDeciC,
@@ -1291,12 +1295,12 @@ static void govTickOnce() {
         const bool ownHold = gPowerMode == kPowerStock && (gTuneHoldMhz | gTuneHoldMs) != 0u;   // whoever chose how long and how fast has chosen the all-core limit too
         for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
             uint32_t effShellCap = burstActive ? gScmi.dom[d].topSustainedIdx : shellCapIdx[d];
-            if (burstActive) {
-                const uint32_t ucap = __atomic_load_n(&gUserCpuCapKhz[d], __ATOMIC_ACQUIRE);
-                if (ucap > 0u) {
-                    const uint32_t uidx = scmiLevelAtMostKhz(gScmi.dom[d].levels, gScmi.dom[d].numLevels, ucap);
-                    if (uidx < effShellCap) effShellCap = uidx;
-                }
+            const uint32_t ucap = __atomic_load_n(&gUserCpuCapKhz[d], __ATOMIC_ACQUIRE);
+            const uint32_t uidx = (ucap > 0u)
+                ? scmiLevelAtMostKhz(gScmi.dom[d].levels, gScmi.dom[d].numLevels, ucap)
+                : gScmi.dom[d].numLevels;
+            if (burstActive && ucap > 0u && uidx < effShellCap) {
+                effShellCap = uidx;
             }
             if (d == 0u && bgCapPerfKhz > 0u && !burstActive) {
                 const uint32_t bidx = scmiLevelAtMostKhz(gScmi.dom[0].levels, gScmi.dom[0].numLevels, bgCapPerfKhz);
@@ -1310,6 +1314,9 @@ static void govTickOnce() {
                                                      gBounce[d], gGov.dom[d].curIdx, tickMs, later || (!off && (inputActive || burstActive)));
             if (modeIdx < effShellCap) effShellCap = modeIdx;
             gGov.cfg[d].maxBoostIdx = modeIdx > topIdx ? modeIdx : topIdx;
+            if (ucap > 0u && uidx < gGov.cfg[d].maxBoostIdx) {
+                gGov.cfg[d].maxBoostIdx = uidx;
+            }
             if (allCoreHot && !ownHold && !burstActive) {
                 const uint32_t mcap = __atomic_load_n(&gMcHotCapKhz[d], __ATOMIC_ACQUIRE);
                 if (mcap > 0u) {
@@ -1329,7 +1336,7 @@ static void govTickOnce() {
             uint32_t next  = cpuGovStep(gScmi.dom[d].levels, gScmi.dom[d].numLevels,
                                         gGov.cfg[d], gGov.dom[d],
                                         busiest[d], domTemp[d], tceil, effShellCap,
-                                        p, uiActive, lowest, burstActive);
+                                        p, uiActive, lowest, burstActive, burstCfg.maxDieDeciC);
             if (d == 0u && renderFloorKhz != 0u && !lowest) {
                 uint32_t rf = scmiLevelAtLeastKhz(gScmi.dom[0].levels, gScmi.dom[0].numLevels, renderFloorKhz);
                 if (rf > gGov.dom[0].lastLimIdx) rf = gGov.dom[0].lastLimIdx;
@@ -2043,7 +2050,7 @@ static void stage7Worker(void *, wait_result_t) {
             if (__atomic_load_n(&gDdr.acvCurMask, __ATOMIC_ACQUIRE) != 0u) {
                 (void)ddrVoteAcv(0u, true);
             }
-            if (__atomic_load_n(&gDdr.curKbps, __ATOMIC_ACQUIRE) >= 16500000u &&
+            if (__atomic_load_n(&gDdr.curKbps, __ATOMIC_ACQUIRE) > 4800000u &&
                 ddrVoteKbps(4800000u, true, true) == 0) {
                 gDdr.autoSt = { 0, 0u, 0u };
                 __atomic_store_n(&gDdr.state, 0, __ATOMIC_RELEASE);
@@ -2606,7 +2613,7 @@ extern "C" int opd2515_ddr_set_auto(uint32_t on) {
                 if (__atomic_load_n(&gDdr.acvCurMask, __ATOMIC_ACQUIRE) != 0u) {
                     (void)ddrVoteAcv(0u, true);
                 }
-                if (__atomic_load_n(&gDdr.curKbps, __ATOMIC_ACQUIRE) >= 16500000u &&
+                if (__atomic_load_n(&gDdr.curKbps, __ATOMIC_ACQUIRE) > 4800000u &&
                     ddrVoteKbps(4800000u, true, true) == 0) {
                     gDdr.autoSt = { 0, 0u, 0u };
                     __atomic_store_n(&gDdr.state, 0, __ATOMIC_RELEASE);

@@ -763,18 +763,28 @@ def _frontmost_matches(fm: dict[str, Any], target_app: str, expected_bundle_id: 
     return False
 
 
-def _clean_safari_state(ctx: HarnessContext) -> None:
-    """Clear Safari Saved Application State & lingering tabs/windows so runs never cross-contaminate."""
-    cmd = (
-        "defaults write com.apple.Safari NSQuitAlwaysKeepsWindows -bool false 2>/dev/null || true; "
-        "defaults write com.apple.Safari AlwaysRestoreSessionAtLaunch -bool false 2>/dev/null || true; "
-        "osascript -e 'if application \"Safari\" is running then tell application \"Safari\" to close every window' 2>/dev/null || true; "
-        "rm -rf "
-        "\"$HOME/Library/Saved Application State/com.apple.Safari.savedState\" "
-        "\"$HOME/Library/Containers/com.apple.Safari/Data/Library/Saved Application State/com.apple.Safari.savedState\" "
-        "\"$HOME/Library/Safari/LastSession.plist\" 2>/dev/null || true"
-    )
-    ctx.ssh(cmd, timeout=10.0)
+def _clean_safari_state(ctx: HarnessContext, *, reset_session: bool = False) -> None:
+    """Close lingering Safari windows before opening a fixture.
+
+    Only deletes Saved Application State / LastSession.plist and modifies Safari defaults
+    when `reset_session=True` (explicit opt-in via `--reset-safari-state`).
+    """
+    parts = [
+        "osascript -e 'if application \"Safari\" is running then tell application \"Safari\" to close every window' 2>/dev/null || true",
+    ]
+    if reset_session:
+        parts.insert(
+            0,
+            "defaults write com.apple.Safari NSQuitAlwaysKeepsWindows -bool false 2>/dev/null || true; "
+            "defaults write com.apple.Safari AlwaysRestoreSessionAtLaunch -bool false 2>/dev/null || true",
+        )
+        parts.append(
+            "rm -rf "
+            "\"$HOME/Library/Saved Application State/com.apple.Safari.savedState\" "
+            "\"$HOME/Library/Containers/com.apple.Safari/Data/Library/Saved Application State/com.apple.Safari.savedState\" "
+            "\"$HOME/Library/Safari/LastSession.plist\" 2>/dev/null || true"
+        )
+    ctx.ssh("; ".join(parts), timeout=10.0)
 
 
 def _exec_launch_app(ctx: HarnessContext, pad: PadUI, phase: dict[str, Any], stop_ev: threading.Event) -> dict[str, Any]:
@@ -985,8 +995,8 @@ def wait_for_thermal_cooldown(
     while not stop_ev.is_set():
         polls += 1
         last_shell, last_die = _read_current_temps(ctx)
-        s_ok = (shell_max_c is None) or (last_shell is None) or (last_shell <= shell_max_c)
-        d_ok = (die_max_c is None) or (last_die is None) or (last_die <= die_max_c)
+        s_ok = (shell_max_c is None) or (last_shell is not None and last_shell <= shell_max_c)
+        d_ok = (die_max_c is None) or (last_die is not None and last_die <= die_max_c)
         if s_ok and d_ok:
             return {
                 "enabled": True,
@@ -1006,9 +1016,11 @@ def wait_for_thermal_cooldown(
             flush=True,
         )
         _sleep_interruptible(5.0, stop_ev)
+    unreadable = (shell_max_c is not None and last_shell is None) or (die_max_c is not None and last_die is None)
     return {
         "enabled": True,
         "passed": False,
+        "reason": "sensors_unreadable" if unreadable else "timeout",
         "waited_s": round(time.monotonic() - t0, 1),
         "polls": polls,
         "shell_max_c": shell_max_c,
@@ -1027,14 +1039,28 @@ def wait_for_quiet_background(
 ) -> dict[str, Any]:
     """Check (and optionally wait for) noisy macOS background indexers/analyzers to settle."""
     deadline = time.monotonic() + max(0.0, float(wait_s))
-    last_audit: dict[str, Any] = {"clean": True, "threshold_cpu": threshold_cpu, "total_noise_cpu_pct": 0.0, "offenders": []}
+    last_audit: dict[str, Any] = {
+        "clean": False,
+        "error": "ps_unreadable",
+        "threshold_cpu": threshold_cpu,
+        "total_noise_cpu_pct": 0.0,
+        "offenders": [],
+    }
     while not stop_ev.is_set():
-        rc, out, _ = ctx.ssh("ps -axo pid=,ppid=,pcpu=,rss=,time=,args= 2>/dev/null || true", timeout=10.0)
-        if rc == 0:
+        rc, out, _ = ctx.ssh("ps -axo pid=,ppid=,pcpu=,rss=,time=,args= 2>/dev/null", timeout=10.0)
+        if rc == 0 and out.strip():
             last_audit = audit_background_noise_from_ps(parse_ps_lines(out), threshold_cpu=threshold_cpu)
+        else:
+            last_audit = {
+                "clean": False,
+                "error": f"ps_failed(rc={rc})",
+                "threshold_cpu": threshold_cpu,
+                "total_noise_cpu_pct": 0.0,
+                "offenders": [],
+            }
         if last_audit["clean"] or time.monotonic() >= deadline:
             break
-        offs = ", ".join(f"{o['name']}({o['cpu_pct']}%)" for o in last_audit["offenders"][:4])
+        offs = ", ".join(f"{o['name']}({o['cpu_pct']}%)" for o in last_audit["offenders"][:4]) or last_audit.get("error", "unreadable")
         print(f"[dw] waiting for noisy background daemons to settle: {offs}", flush=True)
         _sleep_interruptible(5.0, stop_ev)
     return last_audit
@@ -1085,6 +1111,7 @@ class BackgroundWorkloadManager:
         self.pid_file = f"/tmp/opd_dw_bg_{self.tag}.pids"
         self.io_prefix = f"/tmp/opd_dw_io_{self.tag}"
         self._io_seq = 0
+        self.default_ttl_s = 1200
         self.started: list[dict[str, Any]] = []
 
     def _resolve_mem_hog_mb(self, spec: dict[str, Any]) -> int:
@@ -1121,6 +1148,7 @@ class BackgroundWorkloadManager:
     def _build_stressor_cmd(self, spec: dict[str, Any]) -> str:
         stype = str(spec.get("type") or "").strip().lower()
         pf = shlex.quote(self.pid_file)
+        ttl_s = max(60, min(7200, int(spec.get("max_lifetime_s") or self.default_ttl_s)))
         if stype in ("cpu_pulse", "cpu_sustain"):
             workers = max(1, min(8, int(spec.get("workers", 2))))
             duty = 100 if stype == "cpu_sustain" else max(5, min(100, int(spec.get("duty_pct", 65))))
@@ -1129,9 +1157,9 @@ class BackgroundWorkloadManager:
             sleep_s = (period_ms * (100 - duty)) / 100000.0
             perl_code = (
                 f"use Time::HiRes qw(time); "
-                f"my $b={busy_s:.4f}; my $s={sleep_s:.4f}; my $x=1.0001; "
-                f"while(1){{ my $e=time()+$b; while(time()<$e){{ $x=sqrt($x+1.234567); }} "
-                f"select(undef,undef,undef,$s) if $s>0.001; }}"
+                f"my $b={busy_s:.4f}; my $s={sleep_s:.4f}; my $x=1.0001; my $dl=time()+{ttl_s}; "
+                f"while(time()<$dl){{ my $e=time()+$b; while(time()<$e && time()<$dl){{ $x=sqrt($x+1.234567); }} "
+                f"select(undef,undef,undef,$s) if $s>0.001 && time()<$dl; }}"
             )
             return (
                 f"for _i in $(seq 1 {workers}); do "
@@ -1146,12 +1174,12 @@ class BackgroundWorkloadManager:
             # so macOS compressor cannot trivially collapse zero/constant pages!
             chunks = max(1, mb // 16)
             perl_code = (
-                f"my @a; my $c={chunks}; my $pat=''; "
+                f"my @a; my $c={chunks}; my $pat=''; my $dl=time()+{ttl_s}; "
                 f"for my $k (0..1023) {{ $pat .= pack('N4', ($k*2654435761)&0xffffffff, ($k*2246822519)&0xffffffff, ($k*3266489917)&0xffffffff, ($k*668265263)&0xffffffff); }} "
                 f"my $blk = $pat x 1024; "  # 16 MiB incompressible-ish block
                 f"for my $i (1..$c) {{ my $s = $blk; substr($s, 0, 4, pack('N', $i)); push @a, $s; }} "
                 f"my $round = 0; "
-                f"while(1) {{ $round++; for my $r (@a) {{ for (my $off=0; $off < 16*1024*1024; $off += 65536) {{ substr($r, $off, 4, pack('N', $round ^ $off)); }} }} sleep({touch_s}); }}"
+                f"while(time()<$dl) {{ $round++; for my $r (@a) {{ for (my $off=0; $off < 16*1024*1024; $off += 65536) {{ substr($r, $off, 4, pack('N', $round ^ $off)); }} }} sleep({touch_s}); }}"
             )
             return (
                 f"nohup /usr/bin/perl -e {shlex.quote(perl_code)} >/dev/null 2>&1 </dev/null & "
@@ -1163,16 +1191,20 @@ class BackgroundWorkloadManager:
             self._io_seq += 1
             iof = shlex.quote(f"{self.io_prefix}_{self._io_seq}.bin")
             loop_sh = (
-                f"while true; do "
+                f"dl=$(($(date +%s)+{ttl_s})); "
+                f"while [ $(date +%s) -lt $dl ]; do "
                 f"dd if=/dev/zero of={iof} bs=1048576 count={mb} >/dev/null 2>&1; "
-                f"sync; rm -f {iof}; sleep {iv}; done"
+                f"sync; rm -f {iof}; sleep {iv}; done; rm -f {iof}"
             )
             return f"nohup /bin/sh -c {shlex.quote(loop_sh)} >/dev/null 2>&1 </dev/null & echo $! >> {pf}"
         if stype == "shell":
             raw_cmd = str(spec.get("cmd") or "")
             if not raw_cmd:
                 raise ValueError("background shell workload missing 'cmd'")
-            return f"nohup /bin/sh -c {shlex.quote(raw_cmd)} >/dev/null 2>&1 </dev/null & echo $! >> {pf}"
+            return (
+                f"nohup /usr/bin/perl -e 'alarm {ttl_s}; exec @ARGV' /bin/sh -c {shlex.quote(raw_cmd)} "
+                f">/dev/null 2>&1 </dev/null & echo $! >> {pf}"
+            )
         raise ValueError(f"Unknown background workload type: '{stype}'")
 
     def start(self, specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1196,23 +1228,37 @@ class BackgroundWorkloadManager:
             time.sleep(2.0)
         return list(self.started)
 
-    def stop_all(self) -> None:
+    def stop_all(self, retries: int = 2) -> bool:
         if not self.started:
-            return
+            return True
         pf = shlex.quote(self.pid_file)
-        io_glob = f"{shlex.quote(self.io_prefix)}_*.bin"
-        try:
-            self.ctx.ssh(
-                f"if [ -f {pf} ]; then "
-                f"while IFS= read -r _p; do [ -n \"$_p\" ] && {{ pkill -TERM -P \"$_p\" 2>/dev/null || true; kill -TERM \"$_p\" 2>/dev/null || true; }}; done < {pf}; "
-                f"sleep 0.3; "
-                f"while IFS= read -r _p; do [ -n \"$_p\" ] && {{ pkill -KILL -P \"$_p\" 2>/dev/null || true; kill -KILL \"$_p\" 2>/dev/null || true; }}; done < {pf}; "
-                f"fi; rm -f {pf} {io_glob}",
-                timeout=10.0,
-            )
-        except Exception:
-            pass
-        self.started.clear()
+        io_pref = shlex.quote(self.io_prefix)
+        cleanup_cmd = (
+            f"if [ -f {pf} ]; then "
+            f"while IFS= read -r _p; do [ -n \"$_p\" ] && {{ pkill -TERM -P \"$_p\" 2>/dev/null || true; kill -TERM \"$_p\" 2>/dev/null || true; }}; done < {pf}; "
+            f"sleep 0.3; "
+            f"while IFS= read -r _p; do [ -n \"$_p\" ] && {{ pkill -KILL -P \"$_p\" 2>/dev/null || true; kill -KILL \"$_p\" 2>/dev/null || true; }}; done < {pf}; "
+            f"fi; rm -f {pf}; /bin/sh -c 'rm -f \"$1\"_*.bin' _ {io_pref}"
+        )
+        last_err = ""
+        for attempt in range(max(1, int(retries))):
+            try:
+                rc, _, err = self.ctx.ssh(cleanup_cmd, timeout=10.0)
+                if rc == 0:
+                    self.started.clear()
+                    return True
+                last_err = f"rc={rc} {err.strip()[:120]}".strip()
+            except Exception as exc:
+                last_err = str(exc)
+            if attempt + 1 < retries:
+                time.sleep(0.5)
+        print(
+            f"[dw] ERROR: failed to clean up {len(self.started)} remote background workload(s) "
+            f"(pid_file={self.pid_file}): {last_err}; workers will self-expire at TTL",
+            file=sys.stderr,
+            flush=True,
+        )
+        return False
 
 
 def _exec_open_fixture(ctx: HarnessContext, pad: PadUI, phase: dict[str, Any], stop_ev: threading.Event) -> dict[str, Any]:
@@ -1221,8 +1267,9 @@ def _exec_open_fixture(ctx: HarnessContext, pad: PadUI, phase: dict[str, Any], s
     query = str(phase.get("query") or "").lstrip("?")
     post_wait_s = float(phase.get("post_wait_s", 4.0))
     clean_state = bool(phase.get("clean_safari_state", app.lower() == "safari"))
+    reset_session = bool(getattr(ctx, "reset_safari_state", False))
     if app.lower() == "safari" and clean_state:
-        _clean_safari_state(ctx)
+        _clean_safari_state(ctx, reset_session=reset_session)
     if not ctx.fixture_dir:
         deploy_local_fixtures(ctx, [fx])
     assert ctx.fixture_dir is not None
@@ -1230,7 +1277,15 @@ def _exec_open_fixture(ctx: HarnessContext, pad: PadUI, phase: dict[str, Any], s
     rc, _, err = ctx.ssh(f"open -a {shlex.quote(app)} {shlex.quote(url)}", timeout=15.0)
     if post_wait_s > 0:
         _sleep_interruptible(post_wait_s, stop_ev)
-    return {"fixture": fx, "app": app, "url": url, "rc": rc, "cleaned_safari": clean_state and app.lower() == "safari", "err": err.strip()[:200] if err else ""}
+    return {
+        "fixture": fx,
+        "app": app,
+        "url": url,
+        "rc": rc,
+        "cleaned_safari": clean_state and app.lower() == "safari",
+        "reset_safari_session": reset_session and clean_state and app.lower() == "safari",
+        "err": err.strip()[:200] if err else "",
+    }
 
 
 def _exec_jank_bench(ctx: HarnessContext, pad: PadUI, phase: dict[str, Any], stop_ev: threading.Event) -> dict[str, Any]:
@@ -1331,7 +1386,7 @@ def _exec_media_play(ctx: HarnessContext, pad: PadUI, phase: dict[str, Any], sto
         return {"ok": False, "error": f"upload 4K60 clip failed rc={up.returncode}"}
 
     v_before = ctx.serial("video status", r"\[video\]", timeout=5.0) if ctx.with_serial else ""
-    _clean_safari_state(ctx)
+    _clean_safari_state(ctx, reset_session=bool(getattr(ctx, "reset_safari_state", False)))
     url = f"file://{ctx.fixture_dir}/video_4k60.html"
     ctx.ssh(f"open -a Safari {shlex.quote(url)}", timeout=15.0)
     _sleep_interruptible(3.0, stop_ev)
@@ -1442,35 +1497,55 @@ def _exec_interactive_loop(
                     except Exception:
                         h_before = None
             sw_ms: float | None = None
+            sw_timed_out = False
+            sw_measure_err: str | None = None
             measure_fn = getattr(pad, "measure_app_switch", None)
             if callable(measure_fn):
                 try:
                     sw_res = measure_fn(target_app, bundle_id=target_bid, timeout_s=6.0)
                     if isinstance(sw_res, dict) and sw_res.get("ok") and sw_res.get("switch_ms") is not None:
                         sw_ms = float(sw_res["switch_ms"])
-                except Exception:
-                    sw_ms = None
-            else:
+                    elif isinstance(sw_res, dict) and sw_res.get("timed_out"):
+                        sw_timed_out = True
+                    else:
+                        sw_measure_err = str((sw_res or {}).get("error") or "measure_app_switch_unconfirmed")
+                except Exception as exc:
+                    sw_measure_err = str(exc)
+            if sw_ms is None and not sw_timed_out:
+                # Fallback to host polling when on-device helper is absent or failed to execute.
                 sw_t0 = time.monotonic()
-                pad.open_target(target_app, as_app=True)
-                sw_dl = sw_t0 + 6.0
-                while not stop_ev.is_set() and time.monotonic() < sw_dl:
-                    try:
+                poll_ok = False
+                try:
+                    pad.open_target(target_app, as_app=True)
+                    sw_dl = sw_t0 + 6.0
+                    while not stop_ev.is_set() and time.monotonic() < sw_dl:
                         try:
-                            fm = pad.frontmost(include_window=False)
-                        except TypeError:
-                            fm = pad.frontmost()
-                        if _frontmost_matches(fm, target_app, target_bid):
-                            sw_ms = round((time.monotonic() - sw_t0) * 1000.0, 1)
-                            break
-                    except Exception:
-                        pass
-                    time.sleep(0.08)
+                            try:
+                                fm = pad.frontmost(include_window=False)
+                            except TypeError:
+                                fm = pad.frontmost()
+                            poll_ok = True
+                            if _frontmost_matches(fm, target_app, target_bid):
+                                sw_ms = round((time.monotonic() - sw_t0) * 1000.0, 1)
+                                break
+                        except Exception:
+                            pass
+                        time.sleep(0.08)
+                    if sw_ms is None and poll_ok:
+                        sw_timed_out = True
+                except Exception as exc:
+                    sw_measure_err = f"{sw_measure_err or ''}; fallback:{exc}".strip("; ")
             if sw_ms is not None:
                 switch_latencies.append(sw_ms)
-            else:
+            elif sw_timed_out:
                 ui_hangs += 1
                 hang_events.append({"iter": iters, "ts": round(time.time(), 2), "reason": f"app_switch_timeout:{target_app}"})
+            else:
+                print(
+                    f"[dw] WARN: app switch measurement error (not counted as UI hang) for {target_app}: {sw_measure_err}",
+                    file=sys.stderr,
+                    flush=True,
+                )
             # Brief settle on switched app before scrolling/interacting
             if h_before is not None:
                 _sleep_interruptible(0.25, stop_ev)
@@ -1525,9 +1600,10 @@ def _exec_interactive_loop(
     if switch_latencies:
         s_sorted = sorted(switch_latencies)
         n_sw = len(s_sorted)
-        p50_idx = min(n_sw - 1, int(math.floor(0.50 * (n_sw - 1))))
-        p95_idx = min(n_sw - 1, int(math.floor(0.95 * (n_sw - 1))))
-        p99_idx = min(n_sw - 1, int(math.floor(0.99 * (n_sw - 1))))
+        # Nearest-rank percentile (ceil(q * n) - 1), matching kernel fbDtHistPercentileUs
+        p50_idx = max(0, min(n_sw - 1, math.ceil(0.50 * n_sw) - 1))
+        p95_idx = max(0, min(n_sw - 1, math.ceil(0.95 * n_sw) - 1))
+        p99_idx = max(0, min(n_sw - 1, math.ceil(0.99 * n_sw) - 1))
         sw_stats = {
             "count": n_sw,
             "min": round(s_sorted[0], 1),
@@ -1562,6 +1638,7 @@ def _exec_soak_loop(
     total_hangs = 0
     total_iters = 0
     all_sw_p95: list[float] = []
+    total_sw_count = 0
 
     slice_idx = 0
     while not stop_ev.is_set() and time.monotonic() < deadline:
@@ -1578,8 +1655,10 @@ def _exec_soak_loop(
         res = _exec_interactive_loop(ctx, pad, sub_phase, stop_ev)
         total_iters += int(res.get("iterations", 0))
         total_hangs += int(res.get("ui_hangs", 0))
-        if (res.get("switch_latency_ms") or {}).get("p95") is not None:
-            all_sw_p95.append(float(res["switch_latency_ms"]["p95"]))
+        sw_m = res.get("switch_latency_ms") or {}
+        if sw_m.get("p95") is not None:
+            all_sw_p95.append(float(sw_m["p95"]))
+            total_sw_count += int(sw_m.get("count") or 0)
         s_fb = parse_fb_perf(ctx.serial("fb perf dump", r"\[fb\] perf: active=", timeout=6.0)) if ctx.with_serial else {}
         s_tg = parse_thermal_gov(ctx.serial("s6 thermal gov status", r"\[thermal\] gov=", timeout=6.0)) if ctx.with_serial else {}
         if s_fb:
@@ -1612,7 +1691,11 @@ def _exec_soak_loop(
     if merged_fb:
         out["fb_perf"] = merged_fb
     if all_sw_p95:
-        out["switch_latency_ms"] = {"p95": round(max(all_sw_p95), 1), "count": len(all_sw_p95)}
+        out["switch_latency_ms"] = {
+            "p95": round(max(all_sw_p95), 1),
+            "count": total_sw_count,
+            "slice_count": len(all_sw_p95),
+        }
     return out
 
 
@@ -1788,6 +1871,7 @@ def cmd_run_or_watch(args: argparse.Namespace, mode: str) -> int:
         print("\n[dw] Caught interrupt — finalizing report cleanly...", flush=True)
     prev_sigint = signal.signal(signal.SIGINT, _sig)
     prev_sigterm = signal.signal(signal.SIGTERM, _sig)
+    prev_sighup = signal.signal(signal.SIGHUP, _sig) if hasattr(signal, "SIGHUP") else None
 
     scenario: dict[str, Any] = {}
     scenario_name = "watch"
@@ -1886,6 +1970,7 @@ def cmd_run_or_watch(args: argparse.Namespace, mode: str) -> int:
                 lightweight_spikes=lightweight_spikes,
                 verbose=args.verbose,
             )
+            ctx.reset_safari_state = bool(getattr(args, "reset_safari_state", False))  # type: ignore[attr-defined]
             touch_before = None
             if pad is not None and with_serial:
                 try:
@@ -2039,10 +2124,13 @@ def cmd_run_or_watch(args: argparse.Namespace, mode: str) -> int:
                                 flush=True,
                             )
 
+                    if ph.get("fb_perf"):
+                        extra["fb_perf_expected"] = True
                     phase_bg: BackgroundWorkloadManager | None = None
                     st_ms = 0
                     st_started = False
                     fb_started = False
+                    abort_after_phase = False
                     try:
                         if ph.get("background"):
                             phase_bg = BackgroundWorkloadManager(ctx, scope=f"ph{idx}_{pname}")
@@ -2062,7 +2150,10 @@ def cmd_run_or_watch(args: argparse.Namespace, mode: str) -> int:
                         elif ptype == "launch_app":
                             extra["launch"] = _exec_launch_app(ctx, pad, ph, stop_ev)
                         elif ptype == "open_fixture":
-                            extra["fixture"] = _exec_open_fixture(ctx, pad, ph, stop_ev)
+                            of_res = _exec_open_fixture(ctx, pad, ph, stop_ev)
+                            extra["fixture"] = of_res
+                            if int(of_res.get("rc", 0)) != 0:
+                                extra["error"] = f"open_fixture failed (rc={of_res.get('rc')}): {of_res.get('err') or ''}".strip()
                         elif ptype == "ui_actions":
                             extra["ui"] = _exec_ui_actions(ctx, pad, ph)
                             if ph.get("post_wait_s"):
@@ -2084,11 +2175,23 @@ def cmd_run_or_watch(args: argparse.Namespace, mode: str) -> int:
                         elif ptype == "shell_task":
                             extra["shell"] = _exec_shell_task(ctx, ph)
                         elif ptype == "jank_bench":
-                            extra["jank_bench"] = _exec_jank_bench(ctx, pad, ph, stop_ev)
+                            jb_res = _exec_jank_bench(ctx, pad, ph, stop_ev)
+                            extra["jank_bench"] = jb_res
+                            if int(jb_res.get("rc", 0)) != 0:
+                                extra["error"] = f"jank_bench failed (rc={jb_res.get('rc')}): {jb_res.get('err') or ''}".strip()
                         elif ptype == "media_play":
-                            extra["media"] = _exec_media_play(ctx, pad, ph, stop_ev)
+                            mp_res = _exec_media_play(ctx, pad, ph, stop_ev)
+                            extra["media"] = mp_res
+                            if not mp_res.get("ok"):
+                                extra["error"] = str(mp_res.get("error") or "media_play failed")
                         elif ptype == "pm_sleep_resume":
-                            extra["pm_sleep"] = _exec_pm_sleep_resume(ctx, pad, ph, stop_ev)
+                            pm_res = _exec_pm_sleep_resume(ctx, pad, ph, stop_ev)
+                            extra["pm_sleep"] = pm_res
+                            if not pm_res.get("ok"):
+                                extra["error"] = str(
+                                    pm_res.get("error")
+                                    or f"pm_sleep_resume failed (wake_ok={pm_res.get('wake_ok')}, ssh_ok={pm_res.get('ssh_ok')}, smmu_err_delta={pm_res.get('smmu_err_delta')})"
+                                )
                         elif ptype == "quit_app":
                             app = str(ph["app"])
                             ctx.ssh(_build_quit_app_cmd(app), timeout=8.0)
@@ -2100,12 +2203,12 @@ def cmd_run_or_watch(args: argparse.Namespace, mode: str) -> int:
                         extra["error"] = str(exc)
                         print(f"[dw] ERROR in phase {pname}: {exc}", file=sys.stderr, flush=True)
                         if not ph.get("continue_on_error", True):
-                            break
+                            abort_after_phase = True
                     finally:
                         if phase_bg is not None:
                             phase_bg.stop_all()
 
-                    if ph.get("shot") and ctx.with_serial:
+                    if ph.get("shot") and ctx.with_serial and not abort_after_phase:
                         sdir = out_dir / "shots"
                         sdir.mkdir(parents=True, exist_ok=True)
                         with ctx.serial_lock:
@@ -2127,6 +2230,8 @@ def cmd_run_or_watch(args: argparse.Namespace, mode: str) -> int:
                             extra["sys_trace_summary"] = summarize_sys_trace(rows, interval_ms=st_ms)
 
                     phase_extras[pname] = extra
+                    if abort_after_phase:
+                        break
 
             # Stop collector BEFORE teardown so teardown commands never pollute the last measured phase
             collector.stop()
@@ -2259,7 +2364,7 @@ def cmd_run_or_watch(args: argparse.Namespace, mode: str) -> int:
             print(f"     - {out_dir / 'ticks.jsonl'}")
             inv_ok = bool(report["meta"]["invariants"].get("ok", True))
             slo_ok = bool((report.get("slo_result") or {}).get("passed", True))
-            if stop_ev.is_set():
+            if stop_ev.is_set() and mode != "watch":
                 return 130
             return 0 if (inv_ok and slo_ok) else 1
         finally:
@@ -2289,6 +2394,8 @@ def cmd_run_or_watch(args: argparse.Namespace, mode: str) -> int:
     finally:
         signal.signal(signal.SIGINT, prev_sigint)
         signal.signal(signal.SIGTERM, prev_sigterm)
+        if prev_sighup is not None and hasattr(signal, "SIGHUP"):
+            signal.signal(signal.SIGHUP, prev_sighup)
 
 
 def cmd_analyze(args: argparse.Namespace) -> int:
@@ -2356,7 +2463,9 @@ def _apply_variant_cmd(
             lease_wait=lease_wait,
             use_lease=use_lease,
         ) as pad:
-            pad.serial_exec(scmd, None, timeout=6.0)
+            resp = str(pad.serial_exec(scmd, None, timeout=6.0) or "")
+            if not resp.strip() or re.search(r"\b(REFUSED|ERR:|unknown\s+command|invalid)\b", resp, re.I):
+                raise RuntimeError(f"ABBA serial variant command failed/unacknowledged ({scmd}): {resp.strip()[:200]}")
     else:
         rcmd = cmd_spec[len("ssh:"):].strip() if cmd_spec.startswith("ssh:") else cmd_spec.strip()
         lease_cm = DeviceLease(mode="exclusive-ui", owner="dw-abba-setup", wait_sec=lease_wait) if use_lease else None
@@ -2374,16 +2483,26 @@ def _apply_variant_cmd(
 
 def cmd_abba(args: argparse.Namespace) -> int:
     """Run interleaved ABBA (A1 -> B1 -> B2 -> A2 ...) experiments to cancel thermal drift."""
+    a_cmd = (getattr(args, "a_cmd", None) or "").strip()
+    b_cmd = (getattr(args, "b_cmd", None) or "").strip()
+    if bool(a_cmd) != bool(b_cmd):
+        print(
+            "ERROR: ABBA requires either BOTH --a-cmd and --b-cmd or neither "
+            "(one-sided command would leave A2 running under B's configuration).",
+            file=sys.stderr,
+        )
+        return 2
+
     pairs = max(1, int(args.pairs))
     # Build balanced ABBA pattern per 2-run pair: pair 1 = [A, B], pair 2 = [B, A], ...
     seq: list[tuple[str, str, str]] = []
     for p in range(pairs):
         if p % 2 == 0:
-            seq.append(("A", args.a_name, args.a_cmd or ""))
-            seq.append(("B", args.b_name, args.b_cmd or ""))
+            seq.append(("A", args.a_name, a_cmd))
+            seq.append(("B", args.b_name, b_cmd))
         else:
-            seq.append(("B", args.b_name, args.b_cmd or ""))
-            seq.append(("A", args.a_name, args.a_cmd or ""))
+            seq.append(("B", args.b_name, b_cmd))
+            seq.append(("A", args.a_name, a_cmd))
 
     base_tag = args.tag or f"abba-{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}"
     abba_dir = Path(args.out_dir) / base_tag
@@ -2393,38 +2512,74 @@ def cmd_abba(args: argparse.Namespace) -> int:
     runs_meta: list[dict[str, Any]] = []
     print(f"[dw] ABBA plan ({len(seq)} runs): {' -> '.join(f'{v}:{nm}' for v, nm, _ in seq)}", flush=True)
 
-    for idx, (variant, vname, vcmd) in enumerate(seq, start=1):
-        run_tag = f"{idx:02d}_{variant}_{re.sub(r'[^a-zA-Z0-9_-]', '_', vname)}"
-        print(f"\n[dw] ===== ABBA Run {idx}/{len(seq)}: {variant} ({vname}) =====", flush=True)
-        if vcmd:
-            _apply_variant_cmd(
-                vcmd,
-                with_serial=not args.no_serial,
-                host_override=args.host,
-                use_lease=not args.no_lease,
-                lease_wait=args.lease_wait,
+    # Hold one outer exclusive-ui lease for the entire ABBA sequence so no concurrent process
+    # can perturb device state between variant setup and benchmark execution.
+    outer_lease = (
+        DeviceLease(mode="exclusive-ui", owner=f"dw-abba:{base_tag}", wait_sec=args.lease_wait)
+        if not args.no_lease
+        else None
+    )
+    applied_b = False
+    try:
+        if outer_lease is not None:
+            outer_lease.__enter__()
+        for idx, (variant, vname, vcmd) in enumerate(seq, start=1):
+            run_tag = f"{idx:02d}_{variant}_{re.sub(r'[^a-zA-Z0-9_-]', '_', vname)}"
+            print(f"\n[dw] ===== ABBA Run {idx}/{len(seq)}: {variant} ({vname}) =====", flush=True)
+            if vcmd:
+                _apply_variant_cmd(
+                    vcmd,
+                    with_serial=not args.no_serial,
+                    host_override=args.host,
+                    use_lease=False,
+                    lease_wait=args.lease_wait,
+                )
+                if variant == "B":
+                    applied_b = True
+                time.sleep(1.0)
+            rep_path = abba_dir / run_tag / "report.json"
+            if rep_path.is_file():
+                rep_path.unlink()
+            run_ns = argparse.Namespace(**vars(args))
+            run_ns.tag = run_tag
+            run_ns.out_dir = str(abba_dir)
+            run_ns.no_lease = True
+            rc = cmd_run_or_watch(run_ns, "run")
+            if rc == 130:
+                print("[dw] ABBA aborted by user interrupt (Ctrl-C).", file=sys.stderr, flush=True)
+                return 130
+            if rc not in (0, 1) or not rep_path.is_file():
+                print(
+                    f"ERROR: ABBA run {run_tag} failed (rc={rc}, report_exists={rep_path.is_file()})",
+                    file=sys.stderr,
+                )
+                return rc if rc != 0 else 1
+            runs_meta.append(
+                {
+                    "variant": variant,
+                    "name": vname,
+                    "tag": run_tag,
+                    "rc": rc,
+                    "report": json.loads(rep_path.read_text(encoding="utf-8")),
+                }
             )
-            time.sleep(1.0)
-        run_ns = argparse.Namespace(**vars(args))
-        run_ns.tag = run_tag
-        run_ns.out_dir = str(abba_dir)
-        rc = cmd_run_or_watch(run_ns, "run")
-        if rc == 130:
-            print("[dw] ABBA aborted by user interrupt (Ctrl-C).", file=sys.stderr, flush=True)
-            return 130
-        rep_path = abba_dir / run_tag / "report.json"
-        if not rep_path.is_file():
-            print(f"ERROR: ABBA run {run_tag} did not produce report.json (rc={rc})", file=sys.stderr)
-            return 1
-        runs_meta.append(
-            {
-                "variant": variant,
-                "name": vname,
-                "tag": run_tag,
-                "rc": rc,
-                "report": json.loads(rep_path.read_text(encoding="utf-8")),
-            }
-        )
+    except LeaseBusyError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return EXIT_BUSY
+    finally:
+        if applied_b and a_cmd:
+            try:
+                _apply_variant_cmd(
+                    a_cmd,
+                    with_serial=not args.no_serial,
+                    host_override=args.host,
+                    use_lease=False,
+                    lease_wait=args.lease_wait,
+                )
+            except Exception as exc:
+                print(f"[dw] WARN: failed to restore variant A ({args.a_name}) after ABBA: {exc}", file=sys.stderr)
+        if outer_lease is not None:
+            outer_lease.__exit__(None, None, None)
 
     abba = aggregate_abba_runs(runs_meta, a_name=args.a_name, b_name=args.b_name, allow_diff_keys=allow_keys)
     (abba_dir / "abba_report.json").write_text(json.dumps(abba, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -2739,6 +2894,7 @@ def _add_common_monitor_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--wait-cool", help="Pre-run thermal cooldown gate, e.g. 'shell<=33,die<=52'")
     ap.add_argument("--cool-timeout", type=float, default=180.0, help="Max seconds to wait for thermal cooldown gate (default 180)")
     ap.add_argument("--wait-quiet-bg", type=float, default=0.0, help="Wait up to N seconds for noisy background daemons (mediaanalysisd/mds_stores) to settle")
+    ap.add_argument("--reset-safari-state", action="store_true", help="Also clear Safari Saved Application State / LastSession.plist before Safari fixtures (opt-in)")
     ap.add_argument("--quiet", action="store_true", help="Suppress per-tick live stdout summary")
     ap.add_argument("--verbose", action="store_true", help="Verbose debug logging")
 

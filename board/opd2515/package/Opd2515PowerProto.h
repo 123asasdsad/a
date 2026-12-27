@@ -1022,10 +1022,11 @@ inline bool cpuGovShouldWriteScmi(uint32_t prevIdx, uint32_t nextIdx,
 }
 
 // Fast-loop elastic burst tracker (Phase 2 M2-A, aligned with Stock Android .310 3.13-3.80 GHz):
-// Grants up to 2.0s bounded burst window when die < 95.0 C && shell < 41.0 C during touch,
-// app-switch, disk-launch, or heavy redraw bursts. Leaky-bucket budget refills at 2/3x when not
-// bursting and requires >= 600 ms recovery after exhaustion so sustained workloads cleanly return
-// to the slow thermal loop (2362/2227 MHz) without cooking at 12W. Strictly off at lit idle.
+// Grants up to 2.0s bounded burst window when die < policy limit (default 95.0 C) && shell < 41.0 C
+// during touch, app-switch, or heavy redraw bursts. Leaky-bucket budget refills at 2/3x when not
+// bursting (including during screenOff so the first touch after wake has fresh budget) and requires
+// >= 600 ms recovery after exhaustion (~40% max sustained duty cycle under continuous triggering).
+// Strictly off at lit idle.
 struct InteractiveBurstConfig {
     uint32_t maxBurstMs     = 2000u;
     uint32_t rearmMs        = 600u;
@@ -1033,6 +1034,16 @@ struct InteractiveBurstConfig {
     int32_t  maxDieDeciC    = 950;   // < 95.0 C (below SM8845P HW dyntj wall)
     int32_t  maxShellDeciC  = 410;   // < 41.0 C (shellGear < 8, shellPressure == 0)
 };
+
+inline int32_t interactiveBurstMaxDieDeciC(const ThermalPolicyParams &pol, uint32_t tuneDieC) {
+    int32_t lim = 950;
+    if (tuneDieC != 0u && pol.boostMaxTempDeciC > kTsensInvalidDeciC && pol.boostMaxTempDeciC < lim) {
+        lim = pol.boostMaxTempDeciC;
+    } else if (pol.dieHotDeciC > kTsensInvalidDeciC && pol.dieHotDeciC + 30 < lim) {
+        lim = pol.dieHotDeciC + 30;
+    }
+    return lim;
+}
 
 struct InteractiveBurstState {
     uint32_t budgetMs;
@@ -1063,9 +1074,17 @@ inline bool interactiveBurstStep(const InteractiveBurstConfig &cfg,
                                  bool hardCapTripped,
                                  bool triggerEvent,
                                  bool demandActive) {
-    if (!enabled || screenOff || shutdownLatched || hardCapTripped) {
+    if (!enabled || shutdownLatched || hardCapTripped) {
         st.active = false;
         st.holdRemainMs = 0u;
+        return false;
+    }
+    if (screenOff) {
+        st.active = false;
+        st.holdRemainMs = 0u;
+        const uint32_t add = (dtMs * 2u) / 3u;
+        st.budgetMs = (st.budgetMs + add < cfg.maxBurstMs) ? (st.budgetMs + add) : cfg.maxBurstMs;
+        if (st.coolingDown && st.budgetMs >= cfg.rearmMs) st.coolingDown = false;
         return false;
     }
     const bool thermalOk = (dieDeciC > kTsensInvalidDeciC && dieDeciC < cfg.maxDieDeciC) &&
@@ -1161,7 +1180,8 @@ inline uint32_t cpuGovStep(const ScmiPerfLevel *levels, uint32_t numLevels,
                            uint32_t busyPm, int32_t domTempDeciC,
                            uint32_t thermalCeilIdx, uint32_t shellCapIdx,
                            uint8_t pressure, bool uiActive, bool shutdownLatched,
-                           bool burstActive = false) {
+                           bool burstActive = false,
+                           int32_t elasticMaxTempDeciC = 950) {
     if (numLevels == 0u) return 0u;
     const uint32_t maxIdx = numLevels - 1u;
     uint32_t lim = cfg.topSustainedIdx;
@@ -1174,15 +1194,17 @@ inline uint32_t cpuGovStep(const ScmiPerfLevel *levels, uint32_t numLevels,
 
     // Prime 3.53-3.80 GHz Boost:
     // - Normal path: cool (< boostMaxTempDeciC), uncapped, pressure==0, busy > 82%.
-    // - Elastic burst path (M2-A): bounded 2s fast-loop window with die < 95 C && shell < 41 C,
-    //   allowing Prime 3.53-3.80 GHz whenever busy >= 60% (or uiActive && busy >= 50%).
+    // - Elastic burst path (M2-A): bounded 2s fast-loop window with die < elasticMaxTempDeciC &&
+    //   shell < 41 C, strictly honoring user/thermal/mode caps (lim == cfg.topSustainedIdx and
+    //   maxBoostIdx <= user/mode cap).
     bool inBoost = false;
     const bool normalBoost = (pressure == 0u && lim == cfg.topSustainedIdx &&
                               busyPm > 820u && domTempDeciC > kTsensInvalidDeciC &&
                               domTempDeciC < cfg.boostMaxTempDeciC);
-    const bool elasticBoost = (burstActive && pressure == 0u && lim >= cfg.uiFloorIdx &&
+    const bool elasticBoost = (burstActive && pressure == 0u && lim == cfg.topSustainedIdx &&
                                ((uiActive && busyPm >= 500u) || busyPm >= 600u) &&
-                               domTempDeciC > kTsensInvalidDeciC && domTempDeciC < 950);
+                               domTempDeciC > kTsensInvalidDeciC &&
+                               domTempDeciC < elasticMaxTempDeciC);
     if (cfg.allowBoost && !smooth && !shutdownLatched &&
         cfg.maxBoostIdx > lim && (normalBoost || elasticBoost)) {
         lim = (cfg.maxBoostIdx <= maxIdx) ? cfg.maxBoostIdx : maxIdx;
@@ -1349,14 +1371,14 @@ inline uint32_t gpuDcvsStep(const uint32_t *oppMhz, GpuDcvsState &st,
             st.activeRender       = true;
             st.activeRenderStreak = 0u;
         }
-    } else if (st.curOpp == 1u && fenceMoved && busyPct >= 40u) {
-        // Low-OPP escape: at 195 MHz, workMhz <= 195 < 280 can never enter activeRender,
-        // trapping 120 Hz Metal post-wake rendering at 195 MHz / 40-50 Hz (25 ms/frame).
+    } else if (st.curOpp == 1u && fenceMoved && busyPct >= 46u) {
+        // Low-OPP escape: at 195 MHz, busyPct >= 46% (~90 MHz-eq) traps 120 Hz Metal post-wake
+        // rendering at 195 MHz / 40-50 Hz because workMhz <= 195 < 280 never enters activeRender.
         st.quietRenderStreak = 0u;
         if (st.activeRenderStreak < 3u) ++st.activeRenderStreak;
-    } else if (st.curOpp == 2u && st.activeRender && fenceMoved && workMhz >= 85ULL) {
-        // Anti-ping-pong hysteresis at opp=2 (301 MHz): workMhz >= 85 MHz-eq would exceed
-        // 43% busy at 195 MHz and immediately re-enter the 40-50 Hz trap; hold activeRender.
+    } else if (st.curOpp == 2u && st.activeRender && fenceMoved && workMhz >= 65ULL) {
+        // Anti-ping-pong hysteresis at opp=2 (301 MHz): hold threshold (65 MHz-eq) is strictly
+        // below the 195 MHz entry threshold (~90 MHz-eq) so 60..190 MHz-eq steady loads never oscillate.
         st.quietRenderStreak = 0u;
     } else if (workMhz < 180ULL) {
         st.activeRenderStreak = 0u;
@@ -1371,6 +1393,7 @@ inline uint32_t gpuDcvsStep(const uint32_t *oppMhz, GpuDcvsState &st,
     const uint64_t baseUtil = (targetUtilPct >= 25u && targetUtilPct <= 95u) ? targetUtilPct : 50u;
     const uint64_t util = (st.activeRender && baseUtil > 55u) ? 55ULL : baseUtil;
     const uint64_t needMhz = (busyNs * curMhz * 100ULL) / (spanNs * util); // MHz for ~util% utilization
+    const bool holdOpp2Floor = (st.curOpp == 2u && st.activeRender && fenceMoved && workMhz >= 65ULL);
 
     uint32_t want = st.curOpp;
     if (st.fullRunMs >= 50ULL || (uiActive && busyPct > 85u)) {
@@ -1381,7 +1404,8 @@ inline uint32_t gpuDcvsStep(const uint32_t *oppMhz, GpuDcvsState &st,
         if (!uiActive && up > st.curOpp + 2u) up = st.curOpp + 2u;
         want = up;
     } else if (active) {
-        if (st.curOpp > 1u && (needMhz * 10ULL) <= static_cast<uint64_t>(oppMhz[st.curOpp - 1u]) * 8ULL) {
+        if (!holdOpp2Floor && st.curOpp > 1u &&
+            (needMhz * 10ULL) <= static_cast<uint64_t>(oppMhz[st.curOpp - 1u]) * 8ULL) {
             const uint8_t needStreak = uiActive ? static_cast<uint8_t>(4u + st.holdTicks) : 2u;
             if (++st.downStreak >= needStreak) {
                 uint32_t step = (!uiActive && st.curOpp > 2u &&
@@ -1712,6 +1736,14 @@ inline void ddrAutoSyncState(const DdrCpuAutoConfig &cfg,
             st.upStreak = 0u;
             st.downStreak = 0u;
         }
+    } else if (curKbps > cfg.lowKbps) {
+        // Intermediate tier (9.6/12.8 GB/s left over after toggling multi-tier off):
+        // mark state=2 so heavy/UFS load cleanly upshifts to highKbps and idle cools to lowKbps.
+        if (st.state != 2) {
+            st.state = 2;
+            st.upStreak = 0u;
+            st.downStreak = 0u;
+        }
     } else if (curKbps > 0u && st.state != 0) {
         st.state = 0;
         st.upStreak = 0u;
@@ -1773,7 +1805,13 @@ inline uint32_t ddrAutoStepMultiTier(const DdrMultiTierConfig &cfg,
                                      uint32_t gpuBusyPct,
                                      bool uiActive = false,
                                      bool ufsActive = false,
-                                     bool burstActive = false) {
+                                     bool burstActive = false,
+                                     bool forceHigh = false) {
+    if (forceHigh) {
+        st.upStreak   = 0u;
+        st.downStreak = 0u;
+        return (st.state < 3) ? cfg.tierKbps[3] : 0u;
+    }
     const uint32_t maxBusy = (busiestPerf >= busiestPrime) ? busiestPerf : busiestPrime;
     const bool gpuActive   = (gpuBusyPct >= cfg.gpuDeferPct);
 
@@ -1875,11 +1913,11 @@ inline uint32_t ddrAutoStepCpuOnly(const DdrCpuAutoConfig &cfg,
         }
     } else {
         st.upStreak = 0u;
-        if (st.state == 1) {
+        if (st.state == 1 || st.state == 2) {
             // K4.2 (docs/36): During active real touch/keyboard input bursts (`inputActive`),
             // hold DDR at 16.5 GB/s rather than thrashing 16.5 <-> 4.8 GB/s mid-burst.
             // Never triggers unsolicited upshift from state!=1 and leaves idle 100% unchanged!
-            if (inputActive) {
+            if (inputActive && st.state == 1) {
                 st.downStreak = 0u;
             } else if (++st.downStreak >= cfg.downStreakTicks) {
                 st.downStreak = 0u;
@@ -2176,6 +2214,24 @@ inline int32_t selectChassisShellTempDeciC(bool ntcEnabled,
         }
     }
     if (outUsedNtc) *outUsedNtc = false;
+    if (batValid) return (batCentiC / 10) + 20;
+    return kTsensInvalidDeciC;
+}
+
+// Conservative shell temperature for charging thermal protection (always max(board, oled),
+// never relaxed by the 60/40 CPU/GPU shell blend).
+inline int32_t selectChargeShellTempDeciC(bool ntcEnabled,
+                                          bool boardValid, int32_t boardDeciC,
+                                          bool oledValid, int32_t oledDeciC,
+                                          bool batValid, int32_t batCentiC) {
+    const auto plausible = [](int32_t d) -> bool { return d >= 50 && d <= 950; };
+    if (ntcEnabled) {
+        const bool bOk = boardValid && plausible(boardDeciC);
+        const bool oOk = oledValid  && plausible(oledDeciC);
+        if (bOk && oOk) return (boardDeciC >= oledDeciC) ? boardDeciC : oledDeciC;
+        if (bOk) return boardDeciC;
+        if (oOk) return oledDeciC;
+    }
     if (batValid) return (batCentiC / 10) + 20;
     return kTsensInvalidDeciC;
 }

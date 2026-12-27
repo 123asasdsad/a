@@ -739,12 +739,12 @@ static void fbPerfDump() {
     const uint64_t actWinMs  = gFbPerf.activeWinUs / 1000ULL;
     const uint32_t afps10    = opd2515_power::fbFpsTenths(gFbPerf.activeFlips, actWinMs);
     const uint32_t dtMaxUs   = gFbPerf.dtMaxUs;
+    // Split into two <250B prints (sm8845_usbcon_printf stack line buffer is 384B)
+    // while keeping a single wire line so all `[fb] perf:` parsers stay 100% compatible.
     sm8845_usbcon_printf(
         "\r\n[fb] perf: active=%u win=%llums flips=%u distinct=%u distinct_fps=%u.%u intf=%u fps=%u.%u "
         "active_fps=%u.%u active_ms=%llu frame_p50_ms=%u.%02u frame_p95_ms=%u.%02u fps_p99_ms=%u.%02u "
-        "dt_max_ms=%u.%02u idle_gaps=%u jank12ms=%u jank16ms=%u jank33ms=%u "
-        "lag_late=%u fence_max_us=%u latch_max_us=%u in2photon_p50_ms=%u.%02u in2photon_p95_ms=%u.%02u "
-        "scan_ovl=%u drop=%u cb3_fsr=0x%x\r\n",
+        "dt_max_ms=%u.%02u idle_gaps=%u ",
         __atomic_load_n(&opd2515_fb_perf_active, __ATOMIC_RELAXED),
         (unsigned long long)winMs, gFbPerf.flips, gFbPerf.distinct, dfps10 / 10u, dfps10 % 10u,
         intfDelta, fps10 / 10u, fps10 % 10u,
@@ -753,7 +753,12 @@ static void fbPerfDump() {
         p95Us / 1000u, (p95Us % 1000u) / 10u,
         p99Us / 1000u, (p99Us % 1000u) / 10u,
         dtMaxUs / 1000u, (dtMaxUs % 1000u) / 10u,
-        gFbPerf.idleGaps, gFbPerf.jank12ms, gFbPerf.jank16ms, gFbPerf.jank33ms,
+        gFbPerf.idleGaps);
+    sm8845_usbcon_printf(
+        "jank12ms=%u jank16ms=%u jank33ms=%u "
+        "lag_late=%u fence_max_us=%u latch_max_us=%u in2photon_p50_ms=%u.%02u in2photon_p95_ms=%u.%02u "
+        "scan_ovl=%u drop=%u cb3_fsr=0x%x\r\n",
+        gFbPerf.jank12ms, gFbPerf.jank16ms, gFbPerf.jank33ms,
         lagLate, gFbPerf.fenceMaxUs, gFbPerf.latchMaxUs,
         in2p50Us / 1000u, (in2p50Us % 1000u) / 10u,
         in2p95Us / 1000u, (in2p95Us % 1000u) / 10u,

@@ -2513,6 +2513,124 @@ static void testPhase2M2WakeBurstAndMultiTierDdr() {
     assert(computePrimeUiHint(false, true,  false, false) == 1u); // continuous 120Hz flips -> 1
     assert(computePrimeUiHint(false, false, true,  false) == 1u); // interactive burst -> 1
     assert(computePrimeUiHint(false, false, false, true)  == 1u); // touch/HID input -> 1
+
+    // 6. Cold-Diff Red->Green regression tests (OPEN-1..OPEN-7):
+    // 6a. OPEN-1: Burst MUST NEVER bypass user cap (2000 MHz), thermal hard cap (capIdx=16), or custom cpu.temp!
+    {
+        CpuGovDomainState capSt = {};
+        capSt.curIdx = 11u; // 1996.8 MHz
+        const uint32_t userCapIdx = scmiLevelAtMostKhz(primeLvls, 25u, 2000000u); // idx 11 (1996.8 MHz)
+        for (int t = 0; t < 10; ++t) {
+            (void)cpuGovStep(primeLvls, 25u, pcfg, capSt, 900u, 800, 20u, userCapIdx, 0u, true, false, true, 950);
+            assert(primeLvls[capSt.curIdx].khz <= 2000000u);
+        }
+        // Thermal hard cap capIdx=16 (2688 MHz) at die 94.5 C: MUST stay <= 2688 MHz even during burst!
+        CpuGovDomainState thSt = {};
+        thSt.curIdx = 16u;
+        for (int t = 0; t < 10; ++t) {
+            (void)cpuGovStep(primeLvls, 25u, pcfg, thSt, 900u, 945, 16u, 20u, 0u, true, false, true, 950);
+            assert(primeLvls[thSt.curIdx].khz <= 2688000u);
+        }
+        // Custom cpu.temp=75 C lowers burst die ceiling to 76.0 C (pol.boostMaxTempDeciC)
+        const ThermalPolicyParams tunedPol = thermalPolicyTuned(thermalPolicyParams(kThermalProfileBalanced), 75u, 0u, 0u);
+        const int32_t burstDieLim = interactiveBurstMaxDieDeciC(tunedPol, 75u);
+        assert(burstDieLim == 760);
+        InteractiveBurstConfig customCfg = {};
+        customCfg.maxDieDeciC = burstDieLim;
+        InteractiveBurstState cbst = {};
+        cbst.init(customCfg.maxBurstMs);
+        assert(!interactiveBurstStep(customCfg, cbst, 12u, true, false, false, 760, 350, false, true, true));
+        assert(interactiveBurstStep(customCfg, cbst, 12u, true, false, false, 755, 350, false, true, true));
+        // Even if burstActive is manually passed at die=76.5 C with tuned policy (boostMaxTemp=760), Prime stays <= topSustained
+        CpuGovConfig ctCfg = pcfg;
+        ctCfg.boostMaxTempDeciC = tunedPol.boostMaxTempDeciC;
+        CpuGovDomainState ctSt = {};
+        ctSt.curIdx = 20u;
+        (void)cpuGovStep(primeLvls, 25u, ctCfg, ctSt, 900u, 765, 20u, 20u, 0u, true, false, true, burstDieLim);
+        assert(ctSt.curIdx == 20u);
+    }
+
+    // 6b. OPEN-2: Charging shell thermal guard MUST remain conservative max(board, oled), NOT 60/40 blend!
+    {
+        for (int32_t boardD : { 420, 450, 469, 475 }) {
+            const int32_t oledD = 360;
+            const int32_t chgShell = selectChargeShellTempDeciC(true, true, boardD, true, oledD, true, 3400);
+            assert(chgShell == boardD);
+            ChargeHeat chNew{}, chOld{};
+            chNew.init(); chOld.init();
+            chNew.stepCase(chgShell);
+            chOld.stepCase(boardD);
+            assert(chNew.pressure() == chOld.pressure());
+            if (boardD == 420) assert(chNew.pressure() == 1u);
+            if (boardD >= 450) assert(chNew.pressure() == 2u);
+        }
+    }
+
+    // 6c. OPEN-3: mem.high (forceHigh=true) under Multi-Tier DDR MUST immediately reach & hold 16.5 GB/s even at light load!
+    {
+        DdrAutoState mh = { 0, 0u, 0u };
+        assert(ddrAutoStepMultiTier(dcfg, mh, 50u, 50u, 100u, 0u, false, false, false, true) == 16500000u);
+        ddrMultiTierSyncState(dcfg, mh, 16500000u);
+        assert(mh.state == 3 && ddrMultiTierAcvMask(mh.state, dcfg.acvPerfMask) == 4u);
+        for (int i = 0; i < 100; ++i) {
+            assert(ddrAutoStepMultiTier(dcfg, mh, 20u, 20u, 40u, 0u, false, false, false, true) == 0u);
+        }
+        assert(mh.state == 3);
+    }
+
+    // 6d. OPEN-4: GPU opp=1<->2 steady-state sweep 60..190 MHz-eq MUST exhibit ZERO post-settle oscillation!
+    {
+        for (uint64_t work = 60ULL; work <= 190ULL; work += 5ULL) {
+            GpuDcvsState gSw = {};
+            gSw.init(1u, 17u, 5u);
+            uint32_t cur = 1u;
+            uint32_t osc = 0u;
+            for (uint32_t i = 0u; i < 200u; ++i) {
+                uint64_t busyNs = (work * 16000000ULL) / kGpuOpp[cur];
+                if (busyNs > 16000000ULL) busyNs = 16000000ULL;
+                const uint32_t nxt = gpuDcvsStep(kGpuOpp, gSw, busyNs, 16000000ULL, true, false, 600, false, 0u, i * 16ULL, 85u);
+                if (i >= 40u && nxt != cur) osc++;
+                cur = nxt;
+            }
+            assert(osc == 0u);
+        }
+    }
+
+    // 6e. OPEN-5: Burst budget MUST recharge during screenOff so first touch on wake gets burst!
+    {
+        InteractiveBurstState sbst = {};
+        sbst.init(bcfg.maxBurstMs);
+        sbst.budgetMs = 0u;
+        sbst.coolingDown = true;
+        for (int i = 0; i < 100; ++i) {
+            assert(!interactiveBurstStep(bcfg, sbst, 12u, true, true, false, 500, 320, false, false, false));
+        }
+        assert(!sbst.coolingDown && sbst.budgetMs >= bcfg.rearmMs);
+        assert(interactiveBurstStep(bcfg, sbst, 12u, true, false, false, 500, 320, false, true, true));
+    }
+
+    // 6f. OPEN-7: Toggling multiTier off while at 9.6 GB/s MUST upshift to 16.5 GB/s under heavy load AND cool to 4.8 GB/s on idle!
+    {
+        DdrCpuAutoConfig bincfg = {};
+        DdrAutoState binSt = { 1, 0u, 0u };
+        ddrAutoSyncState(bincfg, binSt, 9600000u);
+        assert(binSt.state == 2);
+        uint32_t v = 0u;
+        for (int i = 0; i < 10; ++i) {
+            v = ddrAutoStepCpuOnly(bincfg, binSt, 950u, 950u, 4500u, 5u, false, false, false);
+            if (v != 0u) break;
+        }
+        assert(v == 16500000u);
+        // And under idle from 9.6 GB/s, cools cleanly to 4.8 GB/s after downStreakTicks
+        ddrAutoSyncState(bincfg, binSt, 9600000u);
+        assert(binSt.state == 2);
+        v = 0u;
+        for (int i = 0; i < 45; ++i) {
+            v = ddrAutoStepCpuOnly(bincfg, binSt, 50u, 50u, 100u, 0u, false, false, false);
+            if (v != 0u) break;
+        }
+        assert(v == 4800000u);
+    }
 }
 
 int main() {

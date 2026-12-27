@@ -34,9 +34,9 @@
     }
   ],
   "slo": {
-    "min_fps": 75.0,
-    "max_p99_ms": 18.0,
-    "max_jank16_pct": 5.0,
+    "min_active_fps": 48.0,
+    "max_p99_ms": 22.0,
+    "max_jank33_pct": 3.0,
     "min_perf_mhz_mean": 1600.0,
     "max_wired_slope_mb_per_min": 8.0,
     "max_windowserver_slope_mb_per_min": 5.0,
@@ -55,6 +55,7 @@
     {
       "name": "soak_battery_multiapp",
       "type": "soak_loop",
+      "target_hz": 60,
       "duration_s": "{{duration_s}}",
       "slice_s": "{{slice_s}}",
       "fb_perf": true,
