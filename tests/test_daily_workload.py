@@ -1644,10 +1644,10 @@ class DailyWorkloadTests(unittest.TestCase):
         import daily_workload as dw_mod
         from unittest import mock
 
-        # 1. O8 real Red->Green: spawn a real nested shell child (`sleep 60`) via BackgroundWorkloadManager,
-        #    call stop_all(), and assert ZERO orphaned child processes remain!
+        # 1. O8 real Red->Green:
+        #    (a) active nested child (`sleep 60 & ...; wait`): assert alive BEFORE stop_all(), dead AFTER!
+        #    (b) early-exiting outer shell (`sleep 60 & ...`): assert guard waitpid reaps -$pid cleanly!
         with tempfile.TemporaryDirectory() as td:
-            child_pid_file = Path(td) / "nested_child.pid"
             ctx = dw_mod.HarnessContext(
                 out_dir=Path(td), target="localhost", is_ipv6=False,
                 pad=None, with_serial=False, sample_on_spike=False, log_on_spike=False,
@@ -1656,25 +1656,50 @@ class DailyWorkloadTests(unittest.TestCase):
                 p = subprocess.run(["/bin/sh", "-c", cmd], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout)
                 return p.returncode, p.stdout, p.stderr
             ctx.ssh = _local_sh  # type: ignore[method-assign]
-            mgr = dw_mod.BackgroundWorkloadManager(ctx, scope="reap_test", default_ttl_s=60)
-            mgr.start([{"type": "shell", "cmd": f"sleep 60 & echo $! > {child_pid_file}"}])
-            # Wait briefly for nested sleep child to write its PID
+
+            def _pid_alive(pid: int) -> bool:
+                try:
+                    os.kill(pid, 0)
+                    return True
+                except ProcessLookupError:
+                    return False
+                except PermissionError:
+                    return True
+
+            # (a) Running nested child must survive until stop_all() and die immediately after stop_all()
+            child_pid_file = Path(td) / "nested_child.pid"
+            mgr = dw_mod.BackgroundWorkloadManager(ctx, scope="reap_active", default_ttl_s=60)
+            mgr.start([{"type": "shell", "cmd": f"sleep 60 & echo $! > {child_pid_file}; wait"}])
             for _ in range(30):
                 if child_pid_file.is_file() and child_pid_file.read_text().strip():
                     break
                 time.sleep(0.05)
             self.assertTrue(child_pid_file.is_file(), "nested child pid file written")
             nested_pid = int(child_pid_file.read_text().strip())
+            self.assertTrue(_pid_alive(nested_pid), "nested child must still be alive before stop_all()")
             self.assertTrue(mgr.stop_all())
-            time.sleep(0.15)
-            alive = True
-            try:
-                os.kill(nested_pid, 0)
-            except ProcessLookupError:
-                alive = False
-            except PermissionError:
-                alive = True
-            self.assertFalse(alive, f"nested child pid {nested_pid} survived stop_all()!")
+            for _ in range(20):
+                if not _pid_alive(nested_pid):
+                    break
+                time.sleep(0.05)
+            self.assertFalse(_pid_alive(nested_pid), f"nested child pid {nested_pid} survived stop_all()!")
+
+            # (b) Early-exiting outer shell must also reap its background child via guard waitpid
+            early_pid_file = Path(td) / "early_child.pid"
+            mgr2 = dw_mod.BackgroundWorkloadManager(ctx, scope="reap_early", default_ttl_s=60)
+            mgr2.start([{"type": "shell", "cmd": f"sleep 60 & echo $! > {early_pid_file}"}])
+            for _ in range(30):
+                if early_pid_file.is_file() and early_pid_file.read_text().strip():
+                    break
+                time.sleep(0.05)
+            self.assertTrue(early_pid_file.is_file(), "early child pid file written")
+            early_pid = int(early_pid_file.read_text().strip())
+            self.assertTrue(mgr2.stop_all())
+            for _ in range(20):
+                if not _pid_alive(early_pid):
+                    break
+                time.sleep(0.05)
+            self.assertFalse(_pid_alive(early_pid), f"early-exit child pid {early_pid} survived!")
 
             # 2. O2 real Red->Green: StreamCollector premature EOF (rc=255) sets collector.error!
             fake_ssh = Path(td) / "fake_ssh.sh"
@@ -1697,7 +1722,8 @@ class DailyWorkloadTests(unittest.TestCase):
             self.assertIsNotNone(sc.error)
             self.assertIn("255", str(sc.error))
 
-            # 2b. O2 residual Red->Green: stdout closes while process stays alive holding stderr -> bounded kill + sc.error set!
+            # 2b. O2 residual Red->Green: stdout closes while grandchild holds stderr open -> bounded kill + sc.error set!
+            hang_sleep_pid_file = Path(td) / "hang_sleep.pid"
             hang_ssh = Path(td) / "hang_ssh.sh"
             hang_ssh.write_text(
                 "#!/bin/sh\n"
@@ -1705,7 +1731,7 @@ class DailyWorkloadTests(unittest.TestCase):
                 "echo '@@TICK_BEGIN'\n"
                 "echo '@@TICK_END'\n"
                 "exec 1>&-\n"
-                "sleep 30\n",
+                f"sleep 30 & echo $! > {hang_sleep_pid_file}; wait\n",
                 encoding="utf-8",
             )
             hang_ssh.chmod(0o755)
@@ -1714,10 +1740,17 @@ class DailyWorkloadTests(unittest.TestCase):
                 ticks_path=Path(td) / "ticks_hang.jsonl", lightweight=True,
             )
             t0_h = time.monotonic()
-            with mock.patch.object(dw_mod, "ssh_cmd_prefix", return_value=[str(hang_ssh), "ignored"]):
-                sc_hang._run()
-            self.assertLess(time.monotonic() - t0_h, 6.0)
-            self.assertIsNotNone(sc_hang.error)
+            try:
+                with mock.patch.object(dw_mod, "ssh_cmd_prefix", return_value=[str(hang_ssh), "ignored"]):
+                    sc_hang._run()
+                self.assertLess(time.monotonic() - t0_h, 6.0)
+                self.assertIsNotNone(sc_hang.error)
+            finally:
+                if hang_sleep_pid_file.is_file():
+                    try:
+                        os.kill(int(hang_sleep_pid_file.read_text().strip()), 9)
+                    except Exception:
+                        pass
 
             # 3. O7 real Red->Green: measure_app_switch returns lsappinfo_empty AND fallback frontmost() returns None -> 0 ui_hangs!
             class _EmptyLsappinfoPad:
