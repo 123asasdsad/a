@@ -300,8 +300,9 @@ void onConnectDone(int result) {
         return;
     }
     const bool manual = takeManualJoin(gNet.manualJoinGen, doneGen);
-    if (!manual && result == OPD_WIFI_RES_OK &&
-        (!__atomic_load_n(&gNet.joinPending, __ATOMIC_ACQUIRE) || !doneGen || doneGen != gNet.expectedJoinGen)) {
+    // The first terminal callback consumes the manual owner or the UI
+    // waiter. A later failure for the same generation cannot replace it.
+    if (!manual && !__atomic_load_n(&gNet.joinPending, __ATOMIC_ACQUIRE)) {
         IOLockUnlock(gNet.ioctlLock);
         return;
     }

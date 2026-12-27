@@ -185,6 +185,21 @@ inline bool activateJoinAfterDrain(Station &sta, uint32_t gen, Disconnect discon
     return true;
 }
 
+// Draining the old link can synchronously finish this join. A matching
+// generation alone is stale after wrap, so require a new completion too.
+template <typename Station, typename Disconnect>
+inline bool completeJoinTimeoutAfterDrain(Station &sta, Disconnect disconnect) {
+    const uint32_t seq = __atomic_load_n(&sta.connDoneSeq, __ATOMIC_ACQUIRE);
+    const uint32_t owner = __atomic_load_n(&sta.activeConnGen, __ATOMIC_ACQUIRE);
+    (void)disconnect();
+    if (owner && __atomic_load_n(&sta.connDoneSeq, __ATOMIC_ACQUIRE) != seq &&
+        __atomic_load_n(&sta.doneConnGen, __ATOMIC_ACQUIRE) == owner) return false;
+    sta.lastConnResult = OPD_WIFI_RES_TIMEOUT;
+    __atomic_store_n(&sta.doneConnGen, owner, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&sta.connDoneSeq, 1u, __ATOMIC_RELEASE);
+    return true;
+}
+
 template <typename Poll, typename Stop>
 inline bool waitForDirectedJoinScan(uint32_t gen, const volatile bool &active, Poll poll, Stop stop) {
     for (uint32_t ms = 0; ms < 4500u && active && joinRequestCurrent(gen); ms += 5u) poll(5u);

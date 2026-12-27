@@ -6437,11 +6437,8 @@ static void runQueueStep() {
                                static_cast<uint8_t>(gWifi.eapolRxCount), static_cast<uint8_t>(gWifi.eapolTxCount),
                                gWifi.connSsid, gWifi.connSsidLen);
             wifiDumpDpRegs("wpa2-timeout");
-            wifiDoDisconnect();
-            gWifi.lastConnResult = OPD_WIFI_RES_TIMEOUT;
-            __atomic_store_n(&gWifi.doneConnGen, gWifi.activeConnGen, __ATOMIC_RELEASE);
-            __atomic_fetch_add(&gWifi.connDoneSeq, 1u, __ATOMIC_RELEASE);
-            if (gWifi.cb.onConnectDone) gWifi.cb.onConnectDone(OPD_WIFI_RES_TIMEOUT);
+            if (opd2515_a80211::completeJoinTimeoutAfterDrain(gWifi, wifiDoDisconnect) && gWifi.cb.onConnectDone)
+                gWifi.cb.onConnectDone(OPD_WIFI_RES_TIMEOUT);
         }
 
         if ((rxBatch > 0u || wmiBatch > 0u) && ++busyBatches < 32u) continue;

@@ -1925,7 +1925,7 @@ static struct Bridge {
     uint8_t event[548] = {};
     size_t eventLen = 0;
     int assocResult = kAssocPending;
-    unsigned down = 0, assoc = 0, linkUp = 0;
+    unsigned down = 0, assoc = 0, linkUp = 0, linkOff = 0;
     bool announceDriver = false;
     uint32_t scanning = 0;
     uint64_t scanStartMs = 0;
@@ -1952,7 +1952,7 @@ static void postEvent(uint32_t code, const void *payload, size_t len) {
     gNet.eventLen = len;
     if (len) memcpy(gNet.event, payload, len);
 }
-static void postLink(bool up) { assert(ioctlMutex); if (up) ++gNet.linkUp; }
+static void postLink(bool up) { assert(ioctlMutex); if (up) ++gNet.linkUp; else ++gNet.linkOff; }
 
 #include "../board/opd2515/package/Opd2515WifiNet.cpp"
 #undef OPD2515_WIFI_QUEUE_HOST_TEST
@@ -2417,6 +2417,65 @@ static void leaveCompletedJoin(int result, int afterLeave) {
         assert(gNet.assocResult == afterLeave && gNet.assoc == events);
         runQueueStep();
         assert(!opd2515_wifi_teardown_pending() && gNet.assocResult == afterLeave);
+    }
+}
+
+static void testJoinTimeoutDrain() {
+    for (const uint32_t start : {0u, UINT32_MAX}) for (bool completed : {false, true}) {
+        gNet = {};
+        const uint8_t b = 'B';
+        const uint32_t gen = opd2515_wifi_net_manual_join(&b, 1, nullptr, 0);
+        assert(gen);
+        runQueueStep();
+        gWifi.activeConnGen = gen;
+        gWifi.connDoneSeq = start;
+        gWifi.doneConnGen = gen; // An old numeric match alone is not a new completion.
+        gWifi.lastConnResult = OPD_WIFI_RES_FAIL;
+        bool drained = false;
+        if (completeJoinTimeoutAfterDrain(gWifi, [&] {
+                assert(!drained);
+                drained = true;
+                if (completed) {
+                    gWifi.lastConnResult = OPD_WIFI_RES_BAD_KEY;
+                    gWifi.doneConnGen = gen;
+                    ++gWifi.connDoneSeq;
+                    onConnectDone(OPD_WIFI_RES_BAD_KEY);
+                }
+            })) onConnectDone(OPD_WIFI_RES_TIMEOUT);
+        assert(drained && gWifi.connDoneSeq == start + 1u && gWifi.doneConnGen == gen);
+        assert(wifiManualJoinStatus(gen, start).result == (completed ? OPD_WIFI_RES_BAD_KEY : OPD_WIFI_RES_TIMEOUT));
+        assert(gNet.assocResult == (completed ? kAssocBadKey : kAssocTimeout));
+        assert(gNet.linkOff == 1 && !gNet.manualJoinGen && !gNet.assoc);
+        opd2515_wifi_req_disconnect();
+        runQueueStep();
+    }
+}
+
+static void testTerminalJoinOwnership() {
+    // A final result may be delivered during timeout teardown. A later
+    // timeout for that same generation has no waiter left to complete.
+    for (bool modern : {false, true}) for (bool manual : {false, true}) {
+        gNet = {};
+        gNet.assocDelivery.begin(modern);
+        queueJoin('A');
+        runQueueStep();
+        gNet.expectedJoinGen = gWifi.activeConnGen = gWifi.doneConnGen = gWifi.activeConnReq.gen;
+        gNet.joinPending = true;
+        if (manual) {
+            onConnectDone(OPD_WIFI_RES_OK);
+            const uint8_t b = 'B';
+            assert(opd2515_wifi_net_manual_join(&b, 1, nullptr, 0));
+            runQueueStep();
+            gWifi.activeConnGen = gWifi.doneConnGen = gWifi.activeConnReq.gen;
+        }
+        onConnectDone(OPD_WIFI_RES_BAD_KEY);
+        assert(gNet.assoc == 1 && gNet.linkOff == 1 && gNet.assocResult == kAssocBadKey);
+        onConnectDone(OPD_WIFI_RES_TIMEOUT);
+        assert(gNet.assocDelivery.query(gNet.assocResult) == kAssocBadKey);
+        assert(gNet.linkOff == 1 && !gNet.joinPending && !gNet.manualJoinGen);
+        checkAssocEvent(modern, manual ? kAssocOk : kAssocBadKey, currentBssid);
+        opd2515_wifi_req_disconnect();
+        runQueueStep();
     }
 }
 
@@ -3274,6 +3333,8 @@ int main() {
     wifi_queue_test::testAssociationEventDuringRecovery();
     wifi_queue_test::testRejectedHandoff();
     wifi_queue_test::testSerialCancelQuery();
+    wifi_queue_test::testJoinTimeoutDrain();
+    wifi_queue_test::testTerminalJoinOwnership();
     wifi_queue_test::testRealCompletionAndManualJoin();
     testJoinBssSelection();
     testHotspotScanCacheAndQueue();
