@@ -634,6 +634,8 @@ void detectCountry(char cc[3]) {
     }
 }
 
+#endif // OPD2515_WIFI_QUEUE_HOST_TEST
+
 void disconnectUser() {
     if (gNet.power) gNet.recovery.disconnect();
     else gNet.recovery.setPower(false);
@@ -649,9 +651,10 @@ void disconnectUser() {
     gNet.assocResult = kAssocFailed;
     opd2515_wifi_req_disconnect();
     postLinkDown(false, 0);
-    if (pending && !entAccepted) postAssocResult();
+    if (pending && !entAccepted) postJoinCancellation();
 }
 
+#ifndef OPD2515_WIFI_QUEUE_HOST_TEST
 int handleApple80211(bool isSet, Apple80211Req &rq) {
     ensureLocks();
     IOLockLock(gNet.ioctlLock);
@@ -1237,10 +1240,8 @@ extern "C" uint32_t opd2515_wifi_net_manual_join(const uint8_t *ssid, uint8_t ss
     // overwritten by the worker, and serial joins have no UI waiter.
     const bool pending = __atomic_exchange_n(&gNet.joinPending, false, __ATOMIC_ACQ_REL);
     const bool notified = __atomic_exchange_n(&gNet.enterpriseAssocAccepted, false, __ATOMIC_ACQ_REL);
-    if (pending && !notified) {
-        gNet.assocResult = kAssocFailed;
-        postJoinCancellation();
-    }
+    if (pending) gNet.assocResult = kAssocFailed;
+    if (pending && !notified) postJoinCancellation();
     IOLockUnlock(gNet.ioctlLock);
     return gen;
 }

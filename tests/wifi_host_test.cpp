@@ -2372,6 +2372,48 @@ static void testRejectedHandoff() {
     }
 }
 
+static void testUiCancellationDelivery() {
+    enum Action { Cancel, PowerOff, AcceptedCancel, AcceptedTakeover };
+    for (bool modern : {false, true}) for (auto action : {Cancel, PowerOff, AcceptedCancel, AcceptedTakeover}) {
+        gNet = {};
+        const bool accepted = action == AcceptedCancel || action == AcceptedTakeover;
+        queueJoin('A');
+        IOLockLock(gNet.ioctlLock);
+        finishJoinAdmission(0, modern, false);
+        IOLockUnlock(gNet.ioctlLock);
+        if (accepted) {
+            runQueueStep();
+            gWifi.activeConnGen = gWifi.activeConnReq.gen;
+            onConnectDone(OPD_WIFI_RES_ASSOC_ACCEPTED);
+            assert(gNet.assoc == 1 && gNet.assocResult == kAssocOk);
+        }
+        if (action != AcceptedTakeover) {
+            IOLockLock(gNet.ioctlLock);
+            gNet.power = action != PowerOff;
+            disconnectUser();
+            IOLockUnlock(gNet.ioctlLock);
+            runQueueStep();
+        }
+        const uint8_t id = 'B';
+        const auto b = opd2515_wifi_net_manual_join(&id, 1, nullptr, 0);
+        assert(b && gNet.assocResult == kAssocFailed && !gNet.joinPending);
+        checkAssocEvent(modern, accepted ? kAssocOk : kAssocFailed, accepted ? currentBssid : nullptr);
+        runQueueStep();
+        gWifi.activeConnGen = gWifi.doneConnGen = b;
+        onConnectDone(OPD_WIFI_RES_OK);
+        assert(gNet.assoc == 1 && gNet.assocResult == kAssocOk);
+        if (!accepted)
+            assert(gNet.assocDelivery.query(gNet.assocResult) == (modern ? kAssocOk : kAssocFailed));
+        queueJoin('C');
+        IOLockLock(gNet.ioctlLock);
+        finishJoinAdmission(0, !modern, false);
+        assert(gNet.assocDelivery.query(gNet.assocResult) == kAssocPending);
+        disconnectUser();
+        IOLockUnlock(gNet.ioctlLock);
+        runQueueStep();
+    }
+}
+
 static void testSerialCancelQuery() {
     const struct { int result; uint32_t query; } cases[] = {
         {OPD_WIFI_RES_OK, kAssocOk}, {OPD_WIFI_RES_TIMEOUT, kAssocTimeout},
@@ -3332,6 +3374,7 @@ int main() {
     wifi_queue_test::testSerialLeaveOrdering();
     wifi_queue_test::testAssociationEventDuringRecovery();
     wifi_queue_test::testRejectedHandoff();
+    wifi_queue_test::testUiCancellationDelivery();
     wifi_queue_test::testSerialCancelQuery();
     wifi_queue_test::testJoinTimeoutDrain();
     wifi_queue_test::testTerminalJoinOwnership();
