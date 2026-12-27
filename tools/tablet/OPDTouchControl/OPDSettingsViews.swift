@@ -173,6 +173,15 @@ struct OPDKeyboardSettingsView: View {
                 }
                 .pickerStyle(.segmented)
 
+                HStack {
+                    Text(OPDL10n.s(en: "Keyboard size", zh: "键盘大小"))
+                    Slider(value: $kbd.keyboardPercent, in: 85...130, step: 5)
+                        .accessibilityLabel(OPDL10n.s(en: "Keyboard size", zh: "键盘大小"))
+                    Text("\(Int(kbd.keyboardPercent))%").monospacedDigit().frame(width: 48)
+                    Button(OPDL10n.s(en: "Reset", zh: "重置")) { kbd.keyboardPercent = 100 }
+                        .disabled(kbd.keyboardPercent == 100)
+                }
+
                 Picker(OPDL10n.s(en: "Landscape layout", zh: "横屏布局"), selection: $kbd.landscapeLayoutStyle) {
                     ForEach(OPDLandscapeLayoutStyle.allCases, id: \.rawValue) { ls in
                         Text(ls.label).tag(ls)

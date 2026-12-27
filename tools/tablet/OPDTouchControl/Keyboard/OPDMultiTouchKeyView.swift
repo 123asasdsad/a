@@ -1202,21 +1202,7 @@ final class OPDMultiTouchKeyView: NSView {
             recentlyEndedDirectIDs = recentlyEndedDirectIDs.filter { now - $0.value < 0.25 }
         }
 
-        // Catch any live touching finger whose .began AppKit omitted while dispatching another
-        // finger's event (e.g. rapid 25 ms 2-thumb rollover from space -> next letter).
-        if !isDraggingGrabber && pinchPair == nil {
-            for lt in event.touches(matching: .touching, in: self) {
-                guard lt.phase != .began && lt.phase != .ended && lt.phase != .cancelled else { continue }
-                let ltid = TouchContactID(touch: lt)
-                if contacts[ltid] == nil && cursorSelectFingerID != ltid && recentlyEndedDirectIDs[ltid] == nil {
-                    let lpt = lt.location(in: self)
-                    if !(isCompactFloating && grabberRect.contains(lpt)) {
-                        handleContactDown(id: ltid, at: lpt, source: "directGR-live-began")
-                    }
-                }
-            }
-        }
-
+        // Only an observed begin may start a key. Drags can enter from another window.
         // Resolve both fingers from one event before reporting scale or velocity.
         // The panel may change its window coordinates in response to the callback.
         if phase == .moved, var pair = pinchPair {
@@ -1245,18 +1231,12 @@ final class OPDMultiTouchKeyView: NSView {
                     moveGrabber(tid, point: screenPoint(forLocal: pt))
                     continue
                 }
-                if contacts[tid] == nil && cursorSelectFingerID != tid && recentlyEndedDirectIDs[tid] == nil {
-                    handleContactDown(id: tid, at: pt, source: "directGR-move-began")
-                }
+                guard contacts[tid] != nil || cursorSelectFingerID == tid else { continue }
                 handleContactMove(id: tid, to: pt)
             case .ended, .cancelled:
                 if grabberTouch == tid {
                     endGrabber(tid, cancelled: phase == .cancelled)
                     continue
-                }
-                // Recover a very fast tap whose .began + .ended were coalesced into one NSEvent
-                if phase == .ended && contacts[tid] == nil && cursorSelectFingerID != tid && recentlyEndedDirectIDs[tid] == nil {
-                    handleContactDown(id: tid, at: pt, source: "directGR-end-began")
                 }
                 recentlyEndedDirectIDs[tid] = now
                 routeContactEnd(id: tid, at: pt, cancelled: phase == .cancelled)

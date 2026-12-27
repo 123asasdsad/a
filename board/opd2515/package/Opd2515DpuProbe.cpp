@@ -33,6 +33,8 @@
 #include "Opd2515DispGate.h"
 #include "Opd2515Backlight.h"
 #include "Opd2515Colour.h"
+#include "OpdFade.h"
+#include "OpdSmooth.h"
 #include "Opd2515Dp.h"
 #include "Opd2515DpProto.h"
 
@@ -1046,6 +1048,24 @@ void runDsiDcsRead() {
     dsiMap->release();
 }
 
+// Last confirmed panel value, protected by gDsiLock. Do not publish intermediate levels.
+static uint32_t appliedDbv = 0;
+static volatile int measuredPct = 55;
+static volatile uint32_t autoDbv = 0;
+static bool fadePacket(volatile uint8_t *dsi, volatile uint8_t *pkt, uint32_t v) {
+    uint32_t words[2]={0xc0390003u,0x51u | (v & 0xff00u) | ((v & 255u)<<16)};
+    if (!dsi0SendDma(dsi,pkt,words,2u,8u,"DCS_FADE",true))return false;
+    appliedDbv=v;
+    __atomic_store_n(&measuredPct,int((v*100+1757)/3515),__ATOMIC_RELEASE);
+    return true;
+}
+static void panelRamp(volatile uint8_t *dsi, volatile uint8_t *pkt,uint32_t from,uint32_t to) {
+    for (unsigned i=1;i<11;i++) {
+        if(!fadePacket(dsi,pkt,opd_fade::level(from,to,i,11)))break;
+        IOSleep(8);
+    }
+}
+
 void runDsiBacklight(uint32_t level, bool allowHbm = false) {
     const uint32_t cap = allowHbm ? opd2515_disp::kDsiBlHbmMax : opd2515_disp::kDsiBlNormalMax;
     // The power button uses zero to blank the OLED on the original driver.
@@ -1053,7 +1073,7 @@ void runDsiBacklight(uint32_t level, bool allowHbm = false) {
         level != __atomic_load_n(&gBlTarget, __ATOMIC_ACQUIRE)) return;
     if (level > cap) level = cap;
     if (gDsiLock) IOLockLock(gDsiLock);
-    if (gPanelAsleep) {
+    if (gPanelAsleep || level != __atomic_load_n(&gBlTarget,__ATOMIC_ACQUIRE)) {
         if (gDsiLock) IOLockUnlock(gDsiLock);
         return;
     }
@@ -1067,6 +1087,23 @@ void runDsiBacklight(uint32_t level, bool allowHbm = false) {
         if (gDsiLock) IOLockUnlock(gDsiLock);
         return;
     }
+    if (!allowHbm && level && appliedDbv && appliedDbv != level && gDsiLock &&
+        level == __atomic_load_n(&autoDbv,__ATOMIC_ACQUIRE)) {
+        const uint32_t from=appliedDbv;
+        const unsigned steps=opd_smooth::steps(from,level);
+        for(unsigned i=1;i<steps;i++) {
+            const uint32_t v=opd_smooth::linear(from,level,i,steps);
+            if(v!=appliedDbv && !fadePacket(dsi,pkt,v))break;
+            IOLockUnlock(gDsiLock);
+            IOSleep(12);
+            IOLockLock(gDsiLock);
+            if(gPanelAsleep || opd2515_buttons_is_screen_off() ||
+               level!=__atomic_load_n(&gBlTarget,__ATOMIC_ACQUIRE)) {
+                pktMap->release(); dsiMap->release(); IOLockUnlock(gDsiLock); return;
+            }
+            if(level!=__atomic_load_n(&autoDbv,__ATOMIC_ACQUIRE))break;
+        }
+    }
     // BOE XN254 inverted DBV DCS Long Write (0x39), 3 bytes: [0x51, hi, lo]
     // 6G DMA long packet format: word0 = [wc_lo=3, wc_hi=0, dt=0x39, flags=0xc0(last|long)]
     //                            word1 = [0x51, hi, lo, 0x00]
@@ -1079,6 +1116,7 @@ void runDsiBacklight(uint32_t level, bool allowHbm = false) {
     sm8845_usbcon_printf("\r\n[dpu] %s: sending BOE XN254 DCS 0x51 level=%u (0x%02x %02x)\r\n",
                          allowHbm ? "hbm" : "bl", level, hi, lo);
     const bool sent = dsi0SendDma(dsi, pkt, pktWords, 2u, 8u, allowHbm ? "DCS_HBM(0x51)" : "DCS_BL(0x51)");
+    if(sent){appliedDbv=level; __atomic_store_n(&measuredPct,int((level*100+1757)/3515),__ATOMIC_RELEASE);}
     pktMap->release();
     dsiMap->release();
     if (gDsiLock) IOLockUnlock(gDsiLock);
@@ -1125,6 +1163,9 @@ bool runDsiPanelSleep(bool sleepIn, uint64_t epoch) {
         return false;
     }
     if (sleepIn) {
+        if(!gPanelAsleep && appliedDbv && appliedDbv<=opd2515_bl::kMaxDbv)
+            panelRamp(dsi,pkt,appliedDbv,0);
+        appliedDbv=0;
         gPanelAsleep = true;
         (void)opd2515_disp::vblankSuspendAndDrain(&gVblank);
         uint32_t bl0[2]  = { 0xc0390003u, 0x00000051u };
@@ -1163,12 +1204,17 @@ bool runDsiPanelSleep(bool sleepIn, uint64_t epoch) {
         if (lvl < 1u) lvl = 1u;
         uint32_t bl[2] = { 0xc0390003u, 0x51u | (((lvl >> 8) & 0xffu) << 8) | ((lvl & 0xffu) << 16) };
         __atomic_store_n(&gBlTarget, lvl, __ATOMIC_RELEASE);
+        if (gPanelAsleep) panelRamp(dsi, pkt, 0, lvl);
         bool restored = dsi0SendDma(dsi, pkt, bl, 2u, 8u, "DCS_BL(restore)");
         if (!restored) {
             cleanCycle = false;
             gPanelResult.lastFailure = "restore";
             IOSleep(16);
             restored = dsi0SendDma(dsi, pkt, bl, 2u, 8u, "DCS_BL(retry)");
+        }
+        if (restored) {
+            appliedDbv = lvl;
+            __atomic_store_n(&measuredPct, pct, __ATOMIC_RELEASE);
         }
         recordDcs(restored, 4u, "restoreRetry");
         gPanelAsleep = false;
@@ -1394,6 +1440,8 @@ int opd2515DpuUsbconCmd(const char *line) {
             sm8845_usbcon_printf("\r\n[dpu] usage: dpu bl <1..3515 | 0x001..0xdbb | 1%%..100%%>\r\n");
             return 1;
         }
+        if (lvl > opd2515_disp::kDsiBlNormalMax) lvl = opd2515_disp::kDsiBlNormalMax;
+        __atomic_store_n(&autoDbv, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gBlTarget, lvl, __ATOMIC_RELEASE);
         int32_t pct = static_cast<int32_t>((lvl * 100u + 1757u) / 0x0dbbu);
         if (pct > 100) pct = 100;
@@ -1786,6 +1834,7 @@ static void requestBacklight(int requested, bool manual) {
     } else if (now < __atomic_load_n(&gManualUntil, __ATOMIC_ACQUIRE)) return;
     const int pct = static_cast<int>(opd2515_bl::clampPct(requested));
     __atomic_store_n(&gBlCurPct, pct, __ATOMIC_RELEASE);
+    __atomic_store_n(&autoDbv,manual ? 0u : opd2515_bl::dbv(pct),__ATOMIC_RELEASE);
     __atomic_store_n(&gBlTarget, opd2515_bl::dbv(pct), __ATOMIC_RELEASE);
     launchWorker(kMaskBlSet);
 }
@@ -1795,6 +1844,7 @@ void opd2515_dpu_step_backlight(int deltaPct) {
 void opd2515_dpu_set_backlight_pct(int pct) { requestBacklight(pct, true); }
 void opd2515_dpu_als_backlight_pct(int pct) { requestBacklight(pct, false); }
 
+int opd2515_dpu_applied_pct(void) { return __atomic_load_n(&measuredPct,__ATOMIC_ACQUIRE); }
 int opd2515_dpu_get_backlight_pct(void) {
     int32_t pct = __atomic_load_n(&gBlCurPct, __ATOMIC_RELAXED);
     if (pct < 5) pct = 5;

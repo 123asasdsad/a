@@ -138,70 +138,27 @@ public enum OPDDynamicHitTester {
         config: OPDEngineConfig = OPDEngineConfig(enableDynamicHitBias: true)
     ) -> OPDEngineKeyRect? {
         guard !keys.isEmpty else { return nil }
-        let biased = CGPoint(x: point.x, y: point.y + (config.enableDynamicHitBias ? config.touchCentroidYBiasPt : 0))
-
-        // Direct hit first when bias is disabled (pure geometric accuracy)
-        if !config.enableDynamicHitBias {
-            if let exact = keys.first(where: { $0.hitFrame.contains(biased) }) {
-                return exact
+        // Prediction may resolve gaps, never override an actual key face.
+        if let exact = keys.first(where: { $0.hitFrame.contains(point) }) { return exact }
+        // The physical gap is 4–6 pt horizontally and 5–7 pt vertically.
+        // Only resolve near gaps. Prediction can break ties between letters.
+        let context = String(recentContext.suffix(2)).lowercased()
+        let weights = nextLetterWeights[context] ?? nextLetterWeights[String(context.suffix(1))]
+        var best: OPDEngineKeyRect?
+        var bestScore = CGFloat.infinity
+        for key in keys {
+            let r = key.hitFrame
+            let dx = max(r.minX - point.x, 0, point.x - r.maxX)
+            let dy = max(r.minY - point.y, 0, point.y - r.maxY)
+            let distance = hypot(dx, dy)
+            guard distance <= 4.0, dx == 0 || dy == 0 else { continue }
+            var score = distance
+            if config.enableDynamicHitBias, key.isLetter, let c = key.primaryChar.lowercased().first {
+                score -= min(0.45, (weights?[c] ?? 0) * config.dynamicHitExpansionPt)
             }
-            var best: OPDEngineKeyRect?
-            var bestDist: CGFloat = 10.0
-            for k in keys {
-                let dx = max(k.hitFrame.minX - biased.x, 0, biased.x - k.hitFrame.maxX)
-                let dy = max(k.hitFrame.minY - biased.y, 0, biased.y - k.hitFrame.maxY)
-                let d = hypot(dx, dy)
-                if d < bestDist {
-                    bestDist = d
-                    best = k
-                }
-            }
-            return best
+            if score < bestScore { bestScore = score; best = key }
         }
-
-        let lower = recentContext.lowercased()
-        let boostMap: [Character: CGFloat]
-        if lower.count >= 2, let m2 = nextLetterWeights[String(lower.suffix(2))] {
-            boostMap = m2
-        } else if let last = lower.last, let m1 = nextLetterWeights[String(last)] {
-            boostMap = m1
-        } else {
-            boostMap = [:]
-        }
-
-        var directMatch: OPDEngineKeyRect?
-        for k in keys where k.hitFrame.contains(biased) {
-            directMatch = k
-            break
-        }
-
-        if let dm = directMatch {
-            let inset = dm.hitFrame.insetBy(dx: 7.0, dy: 7.0)
-            if inset.width > 0 && inset.height > 0 && inset.contains(biased) {
-                return dm
-            }
-        }
-
-        var bestKey: OPDEngineKeyRect? = directMatch
-        var bestScore: CGFloat = .greatestFiniteMagnitude
-        let maxSearchRadius: CGFloat = 16.0
-
-        for k in keys {
-            let dx = max(k.hitFrame.minX - biased.x, 0, biased.x - k.hitFrame.maxX)
-            let dy = max(k.hitFrame.minY - biased.y, 0, biased.y - k.hitFrame.maxY)
-            let edgeDist = hypot(dx, dy)
-            if edgeDist > maxSearchRadius { continue }
-
-            let boost = (k.isLetter ? (k.primaryChar.lowercased().first.flatMap { boostMap[$0] } ?? 0.0) : 0.0) * config.dynamicHitExpansionPt
-            let effEdgeDist = max(0.0, edgeDist - boost)
-            let centerDist = hypot(biased.x - k.hitFrame.midX, biased.y - k.hitFrame.midY)
-            let score = effEdgeDist * 2.5 + centerDist * 0.12 - boost
-            if score < bestScore {
-                bestScore = score
-                bestKey = k
-            }
-        }
-        return bestKey
+        return best
     }
 }
 
@@ -436,7 +393,9 @@ public final class OPDKeyStrokeStateMachine {
             // Slide-correction (re-target key while sliding gently horizontally before commit)
             if !t.committed && !t.previewingFlick && abs(dy) < config.flickPreviewDyPt && t.key.isLetter {
                 if let rehit = OPDDynamicHitTester.hitTest(point: point, keys: keys, recentContext: typedBuffer, config: config),
-                   rehit.isLetter && rehit.id != t.key.id {
+                   rehit.isLetter && rehit.id != t.key.id,
+                   hypot(dx, dy) >= 8,
+                   rehit.hitFrame.insetBy(dx: 3, dy: 2).contains(point) {
                     t.key = rehit
                 }
             }
@@ -485,7 +444,7 @@ public final class OPDKeyStrokeStateMachine {
         var finalKey = t.key
         if !isFlick && t.key.isLetter && distance > 8.0 && distance < 46.0 {
             if let rehit = OPDDynamicHitTester.hitTest(point: point, keys: keys, recentContext: typedBuffer, config: config),
-               rehit.isLetter {
+               rehit.isLetter, rehit.hitFrame.insetBy(dx: 3, dy: 2).contains(point) {
                 finalKey = rehit
             }
         }

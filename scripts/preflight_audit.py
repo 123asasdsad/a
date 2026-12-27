@@ -1159,6 +1159,27 @@ def gate_c_host_unit_test(
     if run_macos and AUDIOX_HOST_TEST_C.is_file():
         jobs.append(_run_audiox)
 
+    if run_macos:
+        def run_opd_experiments():
+            # Includes CoreAudio selector mocks and the optional macOS helpers.
+            sources = [
+                "tests/opd_audio_event_test.c",
+                "tests/opd_detector_binding_test.c",
+                "tests/opd_fade_test.cpp",
+                "tests/opd_hold_test.cpp",
+                "tests/opd_key_test.swift",
+                "tests/opd_mic_session_test.cpp",
+                "tests/opd_smooth_test.cpp",
+                "tests/opd_source_test.cpp",
+                "tests/opd_tap_test.cpp",
+            ]
+            result = subprocess.run(["bash", "tests/run_opd_experiments.sh", *sources], cwd=ROOT,
+                                    capture_output=True, text=True)
+            if result.returncode:
+                return "opd_experiments", "FAIL", result.stdout + result.stderr, False
+            return "opd_experiments", "PASS", result.stdout.strip(), False
+        jobs.append(run_opd_experiments)
+
     kbd_dir = ROOT / "tools/tablet/OPDTouchControl/Keyboard"
     swift_l10n = ROOT / "tools/tablet/OPDTouchControl/OPDL10n.swift"
     swift_l10n_test = ROOT / "tests/l10n_swift_test.swift"

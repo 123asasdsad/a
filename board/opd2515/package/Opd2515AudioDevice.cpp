@@ -32,6 +32,9 @@
 #include <string.h>
 
 #include "Opd2515AudioVolume.h"
+#include "Opd2515AudioSource.h"
+#include "OpdMicSession.h"
+#include "OpdSmooth.h"
 
 extern "C" uint32_t opd2515_quiet_delay_ms(uint32_t mult);
 extern "C" {
@@ -177,7 +180,7 @@ uint64_t framesToAbs(uint64_t frames) {
     return t;
 }
 
-OSDictionary *makeControl(bool mute, uint32_t value) {
+OSDictionary *makeControl(bool mute, uint32_t value, bool input) {
     static const char *const keys[] = {
         "control ID", "UsageCase", "base class", "class", "scope", "element", "value",
         "minimum value", "maximum value", "left value", "center value", "right value",
@@ -188,7 +191,7 @@ OSDictionary *makeControl(bool mute, uint32_t value) {
         mute ? 2u : 1u, mute ? 2u : 1u,
         mute ? 0x746f676cu : 0x6c65766cu, // 'togl' / 'levl'
         mute ? 0x6d757465u : 0x766c6d65u, // 'mute' / 'vlme'
-        0x6f757470u, 0u,                  // 'outp', element 0
+        input ? 0x696e7074u : 0x6f757470u, 0u,                  // 'outp', element 0
         value, 0u, mute ? 1u : static_cast<uint32_t>(iceaud::kVolRawMax),
         value, value, value, 1u, 2u, 0u, 0u, 0u, 0u, 1u,
     };
@@ -330,10 +333,10 @@ bool Opd2515AudioDevice::initDevice(bool input, bool dp) {
     dpPlug = 0;
     strlcpy(dpName, "DisplayPort", sizeof(dpName));
     hogOwner = -1;
-    volRaw = 48u;
+    volRaw = input ? 64u : 48u;
     volMute = false;
     volWant = iceaud::gainQ24(volRaw, false);
-    iceaud::slewReset(slew, volWant);
+    iceaud::slewReset(slew, __atomic_load_n(&volWant, __ATOMIC_ACQUIRE));
     lock = IOLockAlloc();
     ownLock = IOLockAlloc();
     statusMemory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kShared, page_size, page_size);
@@ -353,11 +356,17 @@ void Opd2515AudioDevice::free() {
 }
 
 OSArray *Opd2515AudioDevice::controls() {
-    OSArray *a = OSArray::withCapacity(2);
-    for (uint32_t id = 1u; a && !isInput && id <= 2u; ++id) {
-        if (OSDictionary *d = makeControl(id == 2u, id == 2u ? static_cast<uint32_t>(volMute) : volRaw)) {
+    OSArray *a = OSArray::withCapacity(isDp ? 2 : 3);
+    for (uint32_t id = 1u; a && id <= 2u; ++id) {
+        if (OSDictionary *d = makeControl(id == 2u, id == 2u ? static_cast<uint32_t>(volMute) : volRaw, isInput)) {
             a->setObject(d);
             d->release();
+        }
+    }
+    if (a && !isDp && a->getCount() == 2u) {
+        if (OSDictionary *source = opd_source::make(isInput)) {
+            a->setObject(source);
+            source->release();
         }
     }
     return a;
@@ -396,13 +405,13 @@ void Opd2515AudioDevice::publish(IORegistryEntry *e) {
 }
 
 IOReturn Opd2515AudioDevice::setControl(uint32_t id, uint64_t raw) {
-    if (isInput || (id != 1u && id != 2u) || raw > (id == 1u ? static_cast<uint64_t>(iceaud::kVolRawMax) : 1u)) {
+    if ((id != 1u && id != 2u) || raw > (id == 1u ? static_cast<uint64_t>(iceaud::kVolRawMax) : 1u)) {
         return kIOReturnBadArgument;
     }
     IOLockLock(lock);
     if (id == 1u) volRaw = static_cast<uint32_t>(raw);
     else          volMute = (raw != 0u);
-    volWant = iceaud::gainQ24(volRaw, volMute);
+    __atomic_store_n(&volWant,iceaud::gainQ24(volRaw,volMute),__ATOMIC_RELEASE);
     IOLockUnlock(lock);
     publish(this);
     return kIOReturnSuccess;
@@ -466,9 +475,8 @@ IOReturn Opd2515AudioDevice::startIO() {
         while (stopping) IOLockSleep(lock, &stopping, THREAD_UNINT);
         bzero(ring->getBytesNoCopy(), ring->getLength());
         if (isInput) {
-            // Discard stale background-captured samples accumulated while idle, keeping one period
-            // (~5 ms) so the first HAL read gets fresh audio instead of 341 ms old backlog.
-            (void)gMicRing.flushForStart(kPeriodFrames);
+            // No pre-roll across HAL sessions, even when the last ring was full.
+            (void)gMicRing.flushForStart(0);
         }
         EngineStatus *s = status();
         startTime = mach_absolute_time();
@@ -476,14 +484,17 @@ IOReturn Opd2515AudioDevice::startIO() {
         s->hostTime = startTime;
         s->seed = ++seed;
         s->writeEnd = 0;
-        iceaud::slewReset(slew, volWant);
+        iceaud::slewReset(slew, __atomic_load_n(&volWant, __ATOMIC_ACQUIRE));
         __asm__ volatile("dmb ish" ::: "memory");
+        if (isInput) gMicRing.cursor.open();
         running = true;
         setProperty("is running", kOSBooleanTrue);
         if (kernel_thread_start(engineMain, this, &engine) == KERN_SUCCESS) {
             thread_deallocate(engine);
         } else {
+            if (isInput) gMicRing.cursor.close();
             running = false;
+            setProperty("is running", kOSBooleanFalse);
         }
         if (isDp) {
             __atomic_store_n(&gDpRunning, running ? 1u : 0u, __ATOMIC_RELEASE);
@@ -503,6 +514,7 @@ IOReturn Opd2515AudioDevice::startIO() {
 IOReturn Opd2515AudioDevice::stopIO() {
     IOLockLock(lock);
     if (running) {
+        if (isInput) gMicRing.cursor.close();
         running = false;
         stopping = true;
         while (stopping) IOLockSleep(lock, &stopping, THREAD_UNINT);
@@ -545,10 +557,14 @@ void Opd2515AudioDevice::run() {
 
         int16_t *at = buffer + static_cast<uint32_t>(done % kRingFrames) * channels();
         if (isInput) {
-            (void)gMicRing.pop(at, kPeriodFrames);
+            int16_t input[kPeriodFrames];
+            (void)gMicRing.pop(input, kPeriodFrames);
+            const uint32_t gain = __atomic_load_n(&volWant, __ATOMIC_ACQUIRE);
+            for (uint32_t i = 0; i < kPeriodFrames; ++i)
+                at[i] = opd_smooth::scale(input[i], gain);
             gMicPeriods = gMicPeriods + 1u;
         } else if (isDp) {
-            iceaud::apply(at, kPeriodFrames, slew, volWant, done);
+            iceaud::apply(at, kPeriodFrames, slew, __atomic_load_n(&volWant, __ATOMIC_ACQUIRE), done);
             bool sound = false;
             for (uint32_t i = 0; i < kPeriodFrames * kChannels && !sound; ++i) {
                 sound = (at[i] > static_cast<int16_t>(kSilence)) || (at[i] < -static_cast<int16_t>(kSilence));
@@ -560,7 +576,7 @@ void Opd2515AudioDevice::run() {
             if (sound) gDpSound = gDpSound + 1u;
             gDpPeriods = gDpPeriods + 1u;
         } else {
-            iceaud::apply(at, kPeriodFrames, slew, volWant, done);
+            iceaud::apply(at, kPeriodFrames, slew, __atomic_load_n(&volWant, __ATOMIC_ACQUIRE), done);
             bool sound = false;
             for (uint32_t i = 0; i < kPeriodFrames * kChannels && !sound; ++i) {
                 sound = (at[i] > static_cast<int16_t>(kSilence)) || (at[i] < -static_cast<int16_t>(kSilence));

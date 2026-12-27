@@ -132,6 +132,18 @@ void testAutoBrightness() {
     assert(luxToBrightnessPct(200000) == 46u);
     assert(luxToBrightnessPct(5000000) == 100u);
 
+    AutoBrightnessState ramp{};
+    autoBrightnessInit(ramp);
+    assert(!autoRampTarget(ramp, 500000, 0, 55, 0));
+    ramp.enabled = true;
+    assert(autoRampTarget(ramp, 500000, 0, 55, 100));
+    assert(ramp.targetPct == 62);
+    assert(!autoRampTarget(ramp, 500000, 0, 61, 200));
+    assert(autoRampTarget(ramp, 100000, 0, 62, 300));
+    assert(ramp.anchorMilliLux == 400000);
+    assert(autoRampTarget(ramp, 200000, 0, 62, 4000));
+    assert(ramp.targetPct == 46);
+
     // Bright outdoor spike -> steps up smoothly (+4%/step every >=250ms)
     uint32_t out = 0u;
     assert(autoBrightnessUpdate(st, 5000000, 55u, 1000u, &out));

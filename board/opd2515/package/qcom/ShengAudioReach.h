@@ -12,6 +12,10 @@
 extern "C" {
 #endif
 
+// AudioReach apm_api.h and detection_cmn_api.h, revision 95f938bf.
+#define AR_OP_REGISTER_EVENTS 0x0100100Eu
+#define AR_OP_MODULE_EVENT 0x03001000u
+#define AR_EVENT_DETECTION_INFO 0x0800104Fu
 #define AR_APM_IID 1u
 #define AR_AMDB_IID 3u
 #define AR_OP_GRAPH_OPEN 0x01001000u
@@ -162,7 +166,19 @@ typedef struct {
     uint64_t address;                /* write/read done: the buffer */
     uint32_t data_bytes, offset;     /* read done: bytes filled, starting offset bytes into the buffer */
 } ArAnswer;
-enum {ArUnknown = 0, ArBasicResult = 1, ArMapped = 2, ArWriteDone = 3, ArReadDone = 4, ArFrameworkState = 5, ArPrmDone = 6, ArBad = -1};
+enum {ArUnknown = 0, ArBasicResult = 1, ArMapped = 2, ArWriteDone = 3, ArReadDone = 4, ArFrameworkState = 5, ArPrmDone = 6, ArModuleEvent = 7, ArDetectionReport = 8, ArBad = -1};
+// Caller serializes a binding on the GPR owner queue. Packet builders never
+// open a graph or start audio. Use fresh tokens on each registration attempt.
+typedef struct {
+    uint32_t port, module, registration, pending;
+    int state;
+} ArDetectorBinding;
+enum { ArDetached, ArRegistering, ArRegistered, ArDeregistering };
+enum { ArIgnored, ArConfirmed, ArRejected, ArReport };
+uint32_t ar_detector_request(ArDetectorBinding *b, uint8_t *out, uint32_t capacity,
+                             uint32_t port, uint32_t module, uint32_t token, int enable);
+int ar_detector_receive(ArDetectorBinding *b, const uint8_t *in, uint32_t length);
+void ar_detector_reset(ArDetectorBinding *b);
 int ar_parse(const uint8_t *in, uint32_t length, ArAnswer *a);
 
 #ifdef __cplusplus

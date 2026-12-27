@@ -850,7 +850,7 @@ nld_patches = [
         '                if(opd2515_fb_blank_suppressed<=8) {\n'
         '                    IOLog("OPD2515-FB: blank swap #%u suppressed (noblank=1)\\n",opd2515_fb_blank_suppressed);\n'
         '                }\n'
-        '                opd2515_fb_notify_blank_suppressed();\n'
+        '                if (consoleReleased) opd2515_fb_notify_blank_suppressed();\n'
         '            } else if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),\n'
         '                bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {\n'
         '                if(!dpout)native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'
@@ -1989,6 +1989,14 @@ nld_patched = nld_orig
 for old, new in nld_patches:
     assert old in nld_patched, f'NativeLegacyDisplay Stage 5C patch anchor missing: {old[:70]!r}'
     nld_patched = nld_patched.replace(old, new, 1)
+# Keep the boot console through empty initial validations on the internal panel.
+handoff = '            handOffConsole();'
+assert nld_patched.count(handoff) == 1, 'unexpected boot console handoff'
+nld_patched = nld_patched.replace(handoff, """            if (!dpout && !consoleReleased &&
+                (surface || !__atomic_load_n(&opd2515_fb_noblank, __ATOMIC_ACQUIRE) ||
+                 opd2515_buttons_is_screen_off() || nowUs() >= 60000000ULL)) {
+                handOffConsole();
+            }""")
 nld_src = OUT / 'NativeLegacyDisplay.cpp'
 write_if_changed(nld_src, nld_patched)
 

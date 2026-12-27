@@ -111,17 +111,17 @@ func testDynamicHitTestingAndDefaults(_ keys: [OPDEngineKeyRect]) {
     let hitOff = OPDDynamicHitTester.hitTest(point: boundaryER, keys: keys, recentContext: "th", config: defCfg)
     check(hitOff?.id == "r", "With bias OFF, expected 'r', got \(hitOff?.id ?? "nil")")
 
-    // With explicit bias ON, bigram expansion still works as designed
+    // Even explicit bias must respect the exact key rectangle
     let onCfg = OPDEngineConfig(enableDynamicHitBias: true)
     let hitAfterTH = OPDDynamicHitTester.hitTest(point: boundaryER, keys: keys, recentContext: "th", config: onCfg)
-    check(hitAfterTH?.id == "e", "With bias ON, expected 'e' after 'th', got \(hitAfterTH?.id ?? "nil")")
+    check(hitAfterTH?.id == "r", "With bias ON, expected r after 'th', got \(hitAfterTH?.id ?? "nil")")
 
     let clearR = OPDDynamicHitTester.hitTest(point: centerOf("r", in: keys), keys: keys, recentContext: "th", config: onCfg)
     check(clearR?.id == "r", "Interior tap on 'r' must never be hijacked")
 
     let boundaryYU = CGPoint(x: 400.5, y: 36.0)
     let hitAfterQ = OPDDynamicHitTester.hitTest(point: boundaryYU, keys: keys, recentContext: "q", config: onCfg)
-    check(hitAfterQ?.id == "u", "With bias ON, expected 'u' after 'q', got \(hitAfterQ?.id ?? "nil")")
+    check(hitAfterQ?.id == "y", "With bias ON, expected y after 'q', got \(hitAfterQ?.id ?? "nil")")
 }
 
 func testRolloverFastTwoThumbTyping(_ keys: [OPDEngineKeyRect]) {
