@@ -153,6 +153,60 @@ void testWatchdogStateMachine() {
     assert(bgWatchdogStep(wd, false, 59u) == kBgWdogContinue);
     assert(bgWatchdogStep(wd, false, 60u) == kBgWdogReboot);
 
+    // The look for WindowServer never comes back (a process hangs in exec): the time limit still counts, one turn every 2 s.
+    {
+        BgWatchdogState hung = {};
+        BgLookState look = {};
+        bgWatchdogInit(hung, armedCell, 120u);
+        uint32_t up = 8u, looks = 0u;
+        assert(bgWatchdogTurn(hung, look, ++looks, false, up) == kBgWdogContinue);
+        unsigned turns = 0u;
+        while (bgWatchdogTurn(hung, look, looks, false, up += 2u) == kBgWdogContinue) assert(++turns < 100u);
+        assert(up == 120u);   // the usual limit
+
+        // A longer limit, for a start that is slow on purpose, holds as well.
+        BgWatchdogState patient = {};
+        look = {};
+        bgWatchdogInit(patient, armedCell, 600u);
+        for (up = 8u, turns = 0u; bgWatchdogTurn(patient, look, 0u, false, up += 2u) == kBgWdogContinue; ++turns) assert(turns < 400u);
+        assert(up == 600u);
+
+        // Late, but it comes: 50 s for one answer right at the limit, the desktop is there.
+        BgWatchdogState late = {};
+        look = {};
+        bgWatchdogInit(late, armedCell, 120u);
+        for (up = 100u, turns = 0u; turns < 25u; ++turns) assert(bgWatchdogTurn(late, look, 0u, false, up += 2u) == kBgWdogContinue);
+        assert(bgWatchdogTurn(late, look, 1u, true, up += 2u) == kBgWdogContinue && look.turns == 0u);
+
+        // The same after the desktop was there: a system that stands still later is a failed start too.
+        BgWatchdogState later = {};
+        look = {};
+        bgWatchdogInit(later, armedCell, 120u);
+        for (up = 10u, looks = 0u; up < 20u; up += 2u) assert(bgWatchdogTurn(later, look, ++looks, true, up) == kBgWdogContinue);
+        assert(later.healthy);
+        assert(bgConfirmOnReset(later));
+        for (turns = 0u; bgWatchdogTurn(later, look, looks, true, up += 2u) == kBgWdogContinue; ++turns) assert(turns < 100u && bgConfirmOnReset(later) == (turns < 4u));
+        assert(up == 80u);
+
+        // Slow answers are none of that: every third turn one, the start is confirmed.
+        BgWatchdogState slow = {};
+        look = {};
+        bgWatchdogInit(slow, armedCell, 120u);
+        BgWatchdogAction a = kBgWdogContinue;
+        for (up = 8u, looks = 0u, turns = 0u; a == kBgWdogContinue; up += 2u, ++turns) a = bgWatchdogTurn(slow, look, looks += (turns % 3u == 0u), true, up);
+        assert(a == kBgWdogConfirm && up >= kBgSettleUptimeS && up < kBgSettleUptimeS + 10u);
+        assert(bgWatchdogTurn(slow, look, looks, true, up) == kBgWdogDone);
+
+        // Not armed, or without a time limit: never a restart.
+        BgWatchdogState calm = {};
+        look = {};
+        bgWatchdogInit(calm, 0u, 120u);
+        for (turns = 0u; turns < 200u; ++turns) assert(bgWatchdogTurn(calm, look, 0u, false, 8u + 2u * turns) == kBgWdogContinue);
+        bgWatchdogInit(calm, armedCell, 0u);
+        look = {};
+        for (turns = 0u; turns < 200u; ++turns) assert(bgWatchdogTurn(calm, look, 0u, false, 8u + 2u * turns) == kBgWdogContinue);
+    }
+
     // Armed + stable WS for 3 ticks -> returns kBgWdogConfirm!
     BgWatchdogState wdOk = {};
     bgWatchdogInit(wdOk, armedCell, 120u);
