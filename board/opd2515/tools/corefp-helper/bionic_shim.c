@@ -1554,6 +1554,68 @@ char *corefp_shim_strerror(int errnum) { return strerror(errnum); }
 int corefp_shim_atoi(const char *s) { return s ? atoi(s) : 0; }
 long long corefp_shim_atoll(const char *s) { return s ? atoll(s) : 0LL; }
 
+static void corefp_swap_bytes(uint8_t *a, uint8_t *b, size_t size) {
+    if (a == b) return;
+    uint8_t tmp[64];
+    while (size > 0u) {
+        size_t chunk = (size < sizeof(tmp)) ? size : sizeof(tmp);
+        memcpy(tmp, a, chunk);
+        memcpy(a, b, chunk);
+        memcpy(b, tmp, chunk);
+        a += chunk;
+        b += chunk;
+        size -= chunk;
+    }
+}
+
+static void corefp_sift_down(uint8_t *arr, size_t start, size_t count, size_t size, void *compar_fn) {
+    size_t root = start;
+    while (root < count / 2u) {
+        size_t child = root * 2u + 1u;
+        size_t swap_idx = root;
+        if ((int)(int32_t)corefp_x18_call2(
+                compar_fn,
+                (uintptr_t)(arr + swap_idx * size),
+                (uintptr_t)(arr + child * size)) < 0) {
+            swap_idx = child;
+        }
+        if (child + 1u < count &&
+            (int)(int32_t)corefp_x18_call2(
+                compar_fn,
+                (uintptr_t)(arr + swap_idx * size),
+                (uintptr_t)(arr + (child + 1u) * size)) < 0) {
+            swap_idx = child + 1u;
+        }
+        if (swap_idx == root) {
+            return;
+        }
+        corefp_swap_bytes(arr + root * size, arr + swap_idx * size, size);
+        root = swap_idx;
+    }
+}
+
+// In-place O(N log N) heapsort invoking the foreign Linux/Android AArch64 comparator via
+// corefp_x18_call2 (required by Apple Music 7.1.0+ libFPDIFor3P.so; zero heap allocation,
+// re-entrant, and preserves Darwin's reserved x18 across every guest comparison).
+void corefp_shim_qsort(void *base, size_t nmemb, size_t size, void *compar_fn) {
+    if (!base || !compar_fn || nmemb < 2u || size == 0u) return;
+    if (nmemb > SIZE_MAX / size) return;
+    uint8_t *arr = (uint8_t *)base;
+
+    size_t start = nmemb / 2u;
+    while (start > 0u) {
+        --start;
+        corefp_sift_down(arr, start, nmemb, size, compar_fn);
+    }
+
+    size_t end = nmemb;
+    while (end > 1u) {
+        --end;
+        corefp_swap_bytes(arr, arr + end * size, size);
+        corefp_sift_down(arr, 0u, end, size, compar_fn);
+    }
+}
+
 void *corefp_shim___memcpy_chk(void *dst, const void *src, size_t n, size_t dstlen) {
     if (n > dstlen) corefp_shim___stack_chk_fail();
     return memcpy(dst, src, n);
@@ -2604,6 +2666,7 @@ DECL_TRAMP(strxfrm);
 DECL_TRAMP(strerror);
 DECL_TRAMP(atoi);
 DECL_TRAMP(atoll);
+DECL_TRAMP(qsort);
 DECL_TRAMP(snprintf);
 DECL_TRAMP(vsnprintf);
 DECL_TRAMP(vasprintf);
@@ -2771,6 +2834,7 @@ static void *resolve_bionic_only(const char *name) {
         SHIM_FN(strerror),
         SHIM_FN(atoi),
         SHIM_FN(atoll),
+        SHIM_FN(qsort),
         SHIM_FN(snprintf),
         SHIM_FN(vsnprintf),
         SHIM_FN(vasprintf),
