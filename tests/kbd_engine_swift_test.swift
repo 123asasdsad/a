@@ -446,6 +446,24 @@ func testVariantsAndQuickPath(_ keys: [OPDEngineKeyRect]) {
     check(dotVars.contains("…") && dotVars.contains(".com"), "Missing '.' variants")
 }
 
+func testGlobeInputSources() {
+    let abc = OPDInputSourceItem(id: "com.apple.keylayout.ABC", localizedName: "ABC",
+                                 shortName: "ABC", isChinese: false, isSelected: false)
+    let pinyin = OPDInputSourceItem(id: "org.unixnu.inputmethod.OPDRime.Pinyin", localizedName: "OPD Pinyin",
+                                    shortName: "OPD", isChinese: true, isSelected: true)
+    // Observed on OPD2515: the Globe picker showed ABC followed by six checked OPD Pinyin rows.
+    let repeated = [abc] + Array(repeating: pinyin, count: 6)
+    check(OPDInputSourceItem.uniqueByID(repeated) == [abc, pinyin], "Globe must offer selected Pinyin once")
+
+    let other = OPDInputSourceItem(id: "example.other", localizedName: pinyin.localizedName,
+                                   shortName: "Other", isChinese: true, isSelected: false)
+    let renamed = OPDInputSourceItem(id: abc.id, localizedName: "Later name",
+                                     shortName: "ABC", isChinese: false, isSelected: false)
+    check(OPDInputSourceItem.uniqueByID([pinyin, abc, pinyin, other, renamed]) == [pinyin, abc, other],
+          "Keep first occurrence and system order, even when distinct IDs share a name")
+    check(OPDInputSourceItem.uniqueByID([]).isEmpty, "An empty refresh must clear prior sources")
+}
+
 @main
 struct KbdEngineSwiftTestMain {
     static func main() {
@@ -460,6 +478,7 @@ struct KbdEngineSwiftTestMain {
         testFloatingKeyboardQuadrantAvoidance()
         testWCAGContrastAndThreeTiers()
         testVariantsAndQuickPath(keys)
-        print("PASS: kbd_engine_swift_test (10/10 suites: defaults + rollover/spacebar + Return release + HID composer + ZH/term/pw guards + flick/swipe-del/mods + ergonomics + floating quadrant avoidance + WCAG>=4.5:1 + variants 100% GREEN)")
+        testGlobeInputSources()
+        print("PASS: kbd_engine_swift_test (11/11 suites: Globe sources + defaults + rollover/spacebar + Return release + HID composer + ZH/term/pw guards + flick/swipe-del/mods + ergonomics + floating quadrant avoidance + WCAG>=4.5:1 + variants 100% GREEN)")
     }
 }
