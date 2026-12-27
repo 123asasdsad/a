@@ -116,6 +116,21 @@ public struct OPDOtaCompanion: Codable, Equatable, Sendable {
     }
 }
 
+/// Ownership policy for companion-kit staging in `OPDUpdaterSystem.installCompanions()`.
+public enum OPDKitOwnershipPolicy {
+    /// Root installs must re-own every staged kit member from its destination parent directory
+    /// before the atomic swap:
+    /// - `~/...` user-domain kits inherit the user's home owner;
+    /// - `/Library/...` and `/usr/local/bin/...` system-domain kits inherit `root:wheel`, because
+    ///   launchd rejects LaunchDaemon plists or daemons owned by a non-root user (e.g. after a
+    ///   root `tar -xf` preserved the archive builder's uid/gid).
+    /// Non-root installs cannot chown and leave ownership to the OS.
+    public static func mustInheritDestinationOwner(target: String, effectiveUID: UInt32) -> Bool {
+        guard effectiveUID == 0 else { return false }
+        return target.hasPrefix("~/") || target.hasPrefix("/")
+    }
+}
+
 public struct OPDOtaSourceBuild: Codable, Equatable, Sendable {
     public var repoUrl: String
     public var ref: String

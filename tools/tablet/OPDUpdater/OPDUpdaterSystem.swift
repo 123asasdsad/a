@@ -1633,7 +1633,10 @@ public final class OPDUpdaterEngine {
                 if let mode = member.mode {
                     try fm.setAttributes([.posixPermissions: NSNumber(value: mode)], ofItemAtPath: source.path)
                 }
-                if member.target.hasPrefix("~/") && geteuid() == 0 {
+                // Root installs inherit the destination parent owner for both user-domain
+                // (~/...) and system-domain (/Library/..., /usr/local/bin/...) kits. System
+                // parents are root:wheel; launchd rejects non-root LaunchDaemon plists/daemons.
+                if OPDKitOwnershipPolicy.mustInheritDestinationOwner(target: member.target, effectiveUID: geteuid()) {
                     try inheritKitOwner(source, from: target.deletingLastPathComponent())
                 }
                 files.append((source, target))
