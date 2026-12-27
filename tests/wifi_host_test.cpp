@@ -1872,7 +1872,12 @@ static void IOLockLock(IOLock *lock) {
 }
 static void IOLockUnlock(IOLock *lock) { assert(*lock); *lock = false; }
 static void wifiEnsureLocks() {}
-static bool recovering() { return false; }
+static bool recoveryActive;
+static bool recovering() { return recoveryActive; }
+static void opd2515_wifi_set_recovering(bool active) {
+    assert(ioctlMutex);
+    recoveryActive = active;
+}
 
 template <typename Request>
 struct WifiQueueFixture {
@@ -1921,6 +1926,9 @@ static struct Bridge {
     size_t eventLen = 0;
     int assocResult = kAssocPending;
     unsigned down = 0, assoc = 0, linkUp = 0;
+    bool announceDriver = false;
+    uint32_t scanning = 0;
+    uint64_t scanStartMs = 0;
     bool sleeping = false, keyed = false;
     uint32_t connectionId = 0u;
 } gNet;
@@ -2276,6 +2284,33 @@ static void checkAssocEvent(bool modern, uint32_t result, const uint8_t *bssid) 
         memcpy(expected + 0x21c, bssid, 6);
     }
     assert(!memcmp(gNet.event, expected, sizeof(expected)));
+}
+
+static void testAssociationEventDuringRecovery() {
+    // An enterprise acceptance already posted event 9. A pending ordinary
+    // join still needs one failure. Both need a link-down indication.
+    for (bool modern : {false, true}) for (bool accepted : {false, true}) {
+        gNet = {};
+        queueJoin('A');
+        runQueueStep();
+        gNet.expectedJoinGen = gWifi.activeConnGen = gWifi.activeConnReq.gen;
+        gNet.assocDelivery.begin(modern);
+        gNet.joinPending = true;
+        if (accepted) onConnectDone(OPD_WIFI_RES_ASSOC_ACCEPTED);
+        assert(gNet.assoc == (accepted ? 1u : 0u));
+        const auto epoch = opd2515_wifi_net_begin_recovery();
+        assert(recovering() && gNet.recovery.current(epoch));
+        onConnectDone(OPD_WIFI_RES_ASSOC_ACCEPTED); // late intermediate result
+        assert(gNet.assoc == (accepted ? 1u : 0u));
+        onLinkLost(1);
+        checkAssocEvent(modern, accepted ? kAssocOk : kAssocFailed, currentBssid);
+        assert(gNet.down == 1 && gNet.assocResult == kAssocFailed);
+        assert(!gNet.joinPending && !gNet.enterpriseAssocAccepted);
+        assert(gNet.recovery.finish(epoch, true, gNet.power, gNet.linkSuppressed));
+        recoveryActive = false;
+        opd2515_wifi_req_disconnect();
+        runQueueStep();
+    }
 }
 
 static void testRejectedHandoff() {
@@ -3236,6 +3271,7 @@ int main() {
     wifi_queue_test::testRetiringLinkLoss();
     wifi_queue_test::testJoinDrainOwnership();
     wifi_queue_test::testSerialLeaveOrdering();
+    wifi_queue_test::testAssociationEventDuringRecovery();
     wifi_queue_test::testRejectedHandoff();
     wifi_queue_test::testSerialCancelQuery();
     wifi_queue_test::testRealCompletionAndManualJoin();

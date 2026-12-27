@@ -1349,6 +1349,8 @@ extern "C" bool opd2515_wifi_net_retry_offline(void) {
     return retry;
 }
 
+#endif // OPD2515_WIFI_QUEUE_HOST_TEST
+
 extern "C" uint32_t opd2515_wifi_net_begin_recovery(void) {
     ensureLocks();
     IOLockLock(gNet.ioctlLock);
@@ -1357,16 +1359,15 @@ extern "C" uint32_t opd2515_wifi_net_begin_recovery(void) {
     __atomic_store_n(&gNet.announceDriver, false, __ATOMIC_RELEASE);
     gNet.linkSuppressed = true;
     gNet.manualJoinGen = 0u;
-    // A WPSS SSR invalidates any in-flight enterprise two-phase join; clear
-    // the intermediate ACCEPTED latch so a late assoc reply cannot reach the
-    // terminal path after recovery starts.
-    __atomic_store_n(&gNet.enterpriseAssocAccepted, false, __ATOMIC_RELEASE);
+    // Recovery already blocks late join callbacks. Keep the delivery bit
+    // until link loss or cancellation consumes it with the pending request.
     __atomic_store_n(&gNet.scanning, 0u, __ATOMIC_RELEASE);
     gNet.scanStartMs = 0;
     IOLockUnlock(gNet.ioctlLock);
     return epoch;
 }
 
+#ifndef OPD2515_WIFI_QUEUE_HOST_TEST
 extern "C" void opd2515_wifi_net_end_recovery(uint32_t epoch, bool ready) {
     ensureLocks();
     IOLockLock(gNet.ioctlLock);
