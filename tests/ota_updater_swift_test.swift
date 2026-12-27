@@ -725,6 +725,41 @@ private func testGitHubRateLimitAndDirectReleaseFallback() {
     expect(directUrls["opd2515-source-v0.5.2.tar.gz"] == "https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases/download/v0.5.2/opd2515-source-v0.5.2.tar.gz", "source tarball direct URL")
 }
 
+private func testCompanionKitOwnershipPolicy() {
+    // Root installs: both user-domain (~/...) and system-domain (/Library/..., /usr/local/bin/...)
+    // kits must inherit their destination parent owner. System parents are root:wheel; before
+    // the fix only ~/ targets were re-owned, leaving opd-unlockd and its LaunchDaemon plist
+    // owned by the archive builder (macos:staff), so launchd refused to load the daemon.
+    for target in [
+        "~/Library/OPDCamera/OPDCamera.systemextension",
+        "~/Library/LaunchAgents/org.unixnu.opd-camera.plist",
+        "~/bin/opd-hw-check",
+        "/Library/LaunchDaemons/org.unixnu.opd-unlockd.plist",
+        "/Library/Application Support/org.unixnu.OPDUnlock/opd-unlockd",
+        "/Library/Application Support/org.unixnu.OPDUnlock/restore_authdb.sh",
+        "/Library/Security/SecurityAgentPlugins/OPDUnlockPlugin.bundle",
+        "/usr/local/bin/opd-unlock-ctl",
+        "/Applications/OPDPenBridge.app",
+    ] {
+        expect(OPDKitOwnershipPolicy.mustInheritDestinationOwner(target: target, effectiveUID: 0),
+               "root install must inherit destination owner for \(target)")
+    }
+    // Non-root installs cannot chown and must not attempt owner inheritance.
+    for target in [
+        "~/Library/OPDCamera/OPDCamera.systemextension",
+        "/Library/LaunchDaemons/org.unixnu.opd-unlockd.plist",
+        "/usr/local/bin/opd-unlock-ctl",
+    ] {
+        expect(!OPDKitOwnershipPolicy.mustInheritDestinationOwner(target: target, effectiveUID: 501),
+               "non-root install must not inherit owner for \(target)")
+    }
+    // Unexpected relative targets are not silently re-owned.
+    expect(!OPDKitOwnershipPolicy.mustInheritDestinationOwner(target: "relative/path", effectiveUID: 0),
+           "relative target must not inherit destination owner")
+    expect(!OPDKitOwnershipPolicy.mustInheritDestinationOwner(target: "", effectiveUID: 0),
+           "empty target must not inherit destination owner")
+}
+
 @main
 struct OtaUpdaterSwiftTestMain {
     static func main() {
@@ -737,6 +772,7 @@ struct OtaUpdaterSwiftTestMain {
         testCompliantSchemaV2SourceBuildAndOssOnly()
         testVrootContentDigestAndLocalOwnerKeyCompatibility()
         testGitHubRateLimitAndDirectReleaseFallback()
-        print("PASS: ota_updater_swift_test (9/9 suites: Ed25519 sig, build_info/boot_guard parse, breaking gates, SHA-256 diff planner, dual-slot toml, deferred commit/rollback, schema v2 compliant source_build & oss_only, VROOTC01 local-key compatibility, GitHub 403 rate-limit & direct release fallback 100% GREEN)")
+        testCompanionKitOwnershipPolicy()
+        print("PASS: ota_updater_swift_test (10/10 suites: Ed25519 sig, build_info/boot_guard parse, breaking gates, SHA-256 diff planner, dual-slot toml, deferred commit/rollback, schema v2 compliant source_build & oss_only, VROOTC01 local-key compatibility, GitHub 403 rate-limit & direct release fallback, companion-kit ownership policy 100% GREEN)")
     }
 }
