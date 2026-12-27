@@ -585,7 +585,11 @@ class HarnessContext:
         except json.JSONDecodeError:
             res["agent"] = {}
         ps_raw = sec("PS")
-        res["bg_noise_audit"] = audit_background_noise_from_ps(parse_ps_lines(ps_raw)) if ps_raw else {"clean": True, "offenders": [], "total_noise_cpu_pct": 0.0}
+        res["bg_noise_audit"] = (
+            audit_background_noise_from_ps(parse_ps_lines(ps_raw))
+            if ps_raw
+            else {"clean": False, "error": "ps_unreadable", "offenders": [], "total_noise_cpu_pct": 0.0}
+        )
         res["assertions_raw"] = sec("ASSERT")
         res["assertions_summary"] = parse_assertions_summary(res["assertions_raw"])
         return res
@@ -1104,14 +1108,14 @@ class BackgroundWorkloadManager:
     so `stop_all()` always reaps every worker and temp file even after Ctrl-C or errors.
     """
 
-    def __init__(self, ctx: HarnessContext, scope: str = "global") -> None:
+    def __init__(self, ctx: HarnessContext, scope: str = "global", default_ttl_s: int = 1200) -> None:
         self.ctx = ctx
         self.scope = re.sub(r"[^a-zA-Z0-9_]", "_", scope)
         self.tag = f"{ctx.session_id}_{self.scope}"
         self.pid_file = f"/tmp/opd_dw_bg_{self.tag}.pids"
         self.io_prefix = f"/tmp/opd_dw_io_{self.tag}"
         self._io_seq = 0
-        self.default_ttl_s = 1200
+        self.default_ttl_s = max(60, min(14400, int(default_ttl_s)))
         self.started: list[dict[str, Any]] = []
 
     def _resolve_mem_hog_mb(self, spec: dict[str, Any]) -> int:
@@ -1148,7 +1152,7 @@ class BackgroundWorkloadManager:
     def _build_stressor_cmd(self, spec: dict[str, Any]) -> str:
         stype = str(spec.get("type") or "").strip().lower()
         pf = shlex.quote(self.pid_file)
-        ttl_s = max(60, min(7200, int(spec.get("max_lifetime_s") or self.default_ttl_s)))
+        ttl_s = max(60, min(14400, int(spec.get("max_lifetime_s") or self.default_ttl_s)))
         if stype in ("cpu_pulse", "cpu_sustain"):
             workers = max(1, min(8, int(spec.get("workers", 2))))
             duty = 100 if stype == "cpu_sustain" else max(5, min(100, int(spec.get("duty_pct", 65))))
@@ -1201,8 +1205,16 @@ class BackgroundWorkloadManager:
             raw_cmd = str(spec.get("cmd") or "")
             if not raw_cmd:
                 raise ValueError("background shell workload missing 'cmd'")
+            # Run inside its own process group so TTL alarm kills child commands (e.g. ping) too.
+            guard_pl = (
+                f"my $pid = fork(); die $! unless defined $pid; "
+                f"if ($pid == 0) {{ setpgrp(0, 0); exec('/bin/sh', '-c', $ARGV[0]); exit 127; }} "
+                f"$SIG{{ALRM}} = sub {{ kill('TERM', -$pid); select(undef,undef,undef,0.3); kill('KILL', -$pid); exit 0; }}; "
+                f"$SIG{{TERM}} = sub {{ kill('TERM', -$pid); select(undef,undef,undef,0.3); kill('KILL', -$pid); exit 0; }}; "
+                f"alarm({ttl_s}); waitpid($pid, 0);"
+            )
             return (
-                f"nohup /usr/bin/perl -e 'alarm {ttl_s}; exec @ARGV' /bin/sh -c {shlex.quote(raw_cmd)} "
+                f"nohup /usr/bin/perl -e {shlex.quote(guard_pl)} {shlex.quote(raw_cmd)} "
                 f">/dev/null 2>&1 </dev/null & echo $! >> {pf}"
             )
         raise ValueError(f"Unknown background workload type: '{stype}'")
@@ -1391,11 +1403,12 @@ def _exec_media_play(ctx: HarnessContext, pad: PadUI, phase: dict[str, Any], sto
     ctx.ssh(f"open -a Safari {shlex.quote(url)}", timeout=15.0)
     _sleep_interruptible(3.0, stop_ev)
 
-    # Optional lightweight Wi-Fi ping concurrency during media playback
+    # Optional lightweight Wi-Fi ping concurrency during media playback (bounded packet count)
     wifi_bg: BackgroundWorkloadManager | None = None
     if phase.get("wifi_ping", True):
-        wifi_bg = BackgroundWorkloadManager(ctx, scope=f"media_{phase.get('name', 'vpu')}")
-        wifi_bg.start([{"type": "shell", "cmd": "gw=$(route -n get default 2>/dev/null | awk '/gateway:/{print $2; exit}'); [ -n \"$gw\" ] && ping -i 0.5 \"$gw\" >/dev/null 2>&1 || sleep 60"}])
+        ping_cnt = max(20, int(duration_s * 2 + 15))
+        wifi_bg = BackgroundWorkloadManager(ctx, scope=f"media_{phase.get('name', 'vpu')}", default_ttl_s=int(duration_s + 120))
+        wifi_bg.start([{"type": "shell", "cmd": f"gw=$(route -n get default 2>/dev/null | awk '/gateway:/{{print $2; exit}}'); [ -n \"$gw\" ] && ping -i 0.5 -c {ping_cnt} \"$gw\" >/dev/null 2>&1 || sleep {int(duration_s)}"}])
 
     try:
         actions = phase.get("actions") or [
@@ -1871,7 +1884,9 @@ def cmd_run_or_watch(args: argparse.Namespace, mode: str) -> int:
         print("\n[dw] Caught interrupt — finalizing report cleanly...", flush=True)
     prev_sigint = signal.signal(signal.SIGINT, _sig)
     prev_sigterm = signal.signal(signal.SIGTERM, _sig)
-    prev_sighup = signal.signal(signal.SIGHUP, _sig) if hasattr(signal, "SIGHUP") else None
+    prev_sighup = None
+    if hasattr(signal, "SIGHUP") and signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
+        prev_sighup = signal.signal(signal.SIGHUP, _sig)
 
     scenario: dict[str, Any] = {}
     scenario_name = "watch"
@@ -2095,9 +2110,16 @@ def cmd_run_or_watch(args: argparse.Namespace, mode: str) -> int:
                     fx_dir = deploy_local_fixtures(ctx, [str(x) for x in scenario["fixtures"]])
                     print(f"[dw] deployed local fixtures -> {fx_dir}", flush=True)
                 if scenario.get("background_workloads"):
-                    bg_mgr = BackgroundWorkloadManager(ctx, scope="global")
+                    est_dur_s = sum(
+                        float(p.get("duration_s") or p.get("seconds") or 30.0)
+                        + float(p.get("post_wait_s") or 0.0)
+                        + float(p.get("sleep_s") or 0.0)
+                        for p in (scenario.get("phases") or [])
+                    )
+                    bg_ttl_s = max(1200, min(14400, int(est_dur_s + 600)))
+                    bg_mgr = BackgroundWorkloadManager(ctx, scope="global", default_ttl_s=bg_ttl_s)
                     bg_started = bg_mgr.start(list(scenario["background_workloads"]))
-                    print(f"[dw] started {len(bg_started)} concurrent background workload(s)", flush=True)
+                    print(f"[dw] started {len(bg_started)} concurrent background workload(s) (ttl={bg_ttl_s}s)", flush=True)
 
                 for idx, ph in enumerate(scenario["phases"], start=1):
                     if stop_ev.is_set():
@@ -2133,7 +2155,8 @@ def cmd_run_or_watch(args: argparse.Namespace, mode: str) -> int:
                     abort_after_phase = False
                     try:
                         if ph.get("background"):
-                            phase_bg = BackgroundWorkloadManager(ctx, scope=f"ph{idx}_{pname}")
+                            ph_ttl = max(300, int(float(ph.get("duration_s") or ph.get("seconds") or 60.0) + 300))
+                            phase_bg = BackgroundWorkloadManager(ctx, scope=f"ph{idx}_{pname}", default_ttl_s=ph_ttl)
                             phase_bg.start(list(ph["background"]))
 
                         collector.set_phase(pname)
@@ -2148,14 +2171,20 @@ def cmd_run_or_watch(args: argparse.Namespace, mode: str) -> int:
                         if ptype in ("idle", "cooldown", "sustain", "monitor"):
                             _sleep_interruptible(float(ph.get("duration_s", 15.0)), stop_ev)
                         elif ptype == "launch_app":
-                            extra["launch"] = _exec_launch_app(ctx, pad, ph, stop_ev)
+                            la_res = _exec_launch_app(ctx, pad, ph, stop_ev)
+                            extra["launch"] = la_res
+                            if la_res.get("frontmost_ms") is None:
+                                extra["error"] = f"launch_app timeout: {la_res.get('app')} did not reach frontmost"
                         elif ptype == "open_fixture":
                             of_res = _exec_open_fixture(ctx, pad, ph, stop_ev)
                             extra["fixture"] = of_res
                             if int(of_res.get("rc", 0)) != 0:
                                 extra["error"] = f"open_fixture failed (rc={of_res.get('rc')}): {of_res.get('err') or ''}".strip()
                         elif ptype == "ui_actions":
-                            extra["ui"] = _exec_ui_actions(ctx, pad, ph)
+                            ui_res = _exec_ui_actions(ctx, pad, ph)
+                            extra["ui"] = ui_res
+                            if isinstance(ui_res.get("result"), dict) and ui_res["result"].get("ok") is False:
+                                extra["error"] = f"ui_actions failed: {ui_res['result'].get('error') or 'ok=False'}"
                             if ph.get("post_wait_s"):
                                 _sleep_interruptible(float(ph["post_wait_s"]), stop_ev)
                         elif ptype == "interactive_loop":
@@ -2173,7 +2202,10 @@ def cmd_run_or_watch(args: argparse.Namespace, mode: str) -> int:
                             if sk_res.get("switch_latency_ms"):
                                 extra["switch_latency_ms"] = sk_res["switch_latency_ms"]
                         elif ptype == "shell_task":
-                            extra["shell"] = _exec_shell_task(ctx, ph)
+                            sh_res = _exec_shell_task(ctx, ph)
+                            extra["shell"] = sh_res
+                            if int(sh_res.get("rc", 0)) != 0:
+                                extra["error"] = f"shell_task failed (rc={sh_res.get('rc')})"
                         elif ptype == "jank_bench":
                             jb_res = _exec_jank_bench(ctx, pad, ph, stop_ev)
                             extra["jank_bench"] = jb_res
@@ -2342,6 +2374,7 @@ def cmd_run_or_watch(args: argparse.Namespace, mode: str) -> int:
                 "klog_head": [hb, ha],
                 "thermal_gate": thermal_gate_res,
                 "bg_noise_audit": bg_noise_audit,
+                "collector_error": collector.error,
                 "preconditions": {k: v for k, v in preconditions.items() if v is not None},
                 "batt_suspend": {
                     "requested": batt_suspend_enabled,
@@ -2464,7 +2497,7 @@ def _apply_variant_cmd(
             use_lease=use_lease,
         ) as pad:
             resp = str(pad.serial_exec(scmd, None, timeout=6.0) or "")
-            if not resp.strip() or re.search(r"\b(REFUSED|ERR:|unknown\s+command|invalid)\b", resp, re.I):
+            if not resp.strip() or re.search(r"(?:REFUSED|ERR:|unknown\s+(?:subcommand|command)|usage:|invalid)", resp, re.I):
                 raise RuntimeError(f"ABBA serial variant command failed/unacknowledged ({scmd}): {resp.strip()[:200]}")
     else:
         rcmd = cmd_spec[len("ssh:"):].strip() if cmd_spec.startswith("ssh:") else cmd_spec.strip()
@@ -2527,6 +2560,8 @@ def cmd_abba(args: argparse.Namespace) -> int:
             run_tag = f"{idx:02d}_{variant}_{re.sub(r'[^a-zA-Z0-9_-]', '_', vname)}"
             print(f"\n[dw] ===== ABBA Run {idx}/{len(seq)}: {variant} ({vname}) =====", flush=True)
             if vcmd:
+                if variant == "B":
+                    applied_b = True
                 _apply_variant_cmd(
                     vcmd,
                     with_serial=not args.no_serial,
@@ -2534,8 +2569,6 @@ def cmd_abba(args: argparse.Namespace) -> int:
                     use_lease=False,
                     lease_wait=args.lease_wait,
                 )
-                if variant == "B":
-                    applied_b = True
                 time.sleep(1.0)
             rep_path = abba_dir / run_tag / "report.json"
             if rep_path.is_file():
@@ -2654,7 +2687,8 @@ def cmd_check_env(args: argparse.Namespace) -> int:
                 "bootargs_flags": u.get("bootargs_flags"),
                 "bg_noise_audit": bg,
                 "ready_for_perf_bench": (
-                    bool(bg.get("clean", True))
+                    bool(bg.get("clean", False))
+                    and (shell_c is not None or die_c is not None)
                     and (shell_c is None or shell_c <= 35.0)
                     and (die_c is None or die_c <= 55.0)
                 ),

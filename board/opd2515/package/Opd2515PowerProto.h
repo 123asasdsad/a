@@ -1073,7 +1073,8 @@ inline bool interactiveBurstStep(const InteractiveBurstConfig &cfg,
                                  int32_t shellDeciC,
                                  bool hardCapTripped,
                                  bool triggerEvent,
-                                 bool demandActive) {
+                                 bool demandActive,
+                                 bool thermalPressureActive = false) {
     if (!enabled || shutdownLatched || hardCapTripped) {
         st.active = false;
         st.holdRemainMs = 0u;
@@ -1087,7 +1088,8 @@ inline bool interactiveBurstStep(const InteractiveBurstConfig &cfg,
         if (st.coolingDown && st.budgetMs >= cfg.rearmMs) st.coolingDown = false;
         return false;
     }
-    const bool thermalOk = (dieDeciC > kTsensInvalidDeciC && dieDeciC < cfg.maxDieDeciC) &&
+    const bool thermalOk = !thermalPressureActive &&
+                           (dieDeciC > kTsensInvalidDeciC && dieDeciC < cfg.maxDieDeciC) &&
                            (shellDeciC <= kTsensInvalidDeciC || shellDeciC < cfg.maxShellDeciC);
     if (!thermalOk) {
         st.active = false;
@@ -1173,6 +1175,60 @@ inline uint32_t activeRenderFloorKhz(ActiveRenderFloorState &st,
         return floorKhz;
     }
     return 0u;
+}
+
+// Pure per-domain cap composition shared by Opd2515ThermalPower.cpp and Gate C host tests.
+// Guarantees burst NEVER bypasses explicit user limits (gUserCpuCapKhz, freq mcap override, ownHold).
+struct CpuDomainBurstCaps {
+    uint32_t effShellCap;
+    uint32_t maxBoostIdx;
+    bool     allowBoost;
+};
+
+inline bool burstLiftsCpuBounce(bool inputActive, bool burstActive, bool ownHold) {
+    return inputActive || (burstActive && !ownHold);
+}
+
+inline CpuDomainBurstCaps computeCpuDomainBurstCaps(const ScmiPerfLevel *levels,
+                                                    uint32_t numLevels,
+                                                    uint32_t domain,
+                                                    uint32_t topSustainedIdx,
+                                                    uint32_t shellCapIdx,
+                                                    uint32_t userCapKhz,
+                                                    uint32_t bgCapPerfKhz,
+                                                    uint32_t modeIdx,
+                                                    uint32_t mcHotCapKhz,
+                                                    bool mcHotCapUserOverride,
+                                                    bool allCoreHot,
+                                                    bool ownHold,
+                                                    bool burstActive,
+                                                    bool turbo,
+                                                    bool pacedOff) {
+    uint32_t effShellCap = burstActive ? topSustainedIdx : shellCapIdx;
+    const uint32_t uidx = (userCapKhz > 0u)
+        ? scmiLevelAtMostKhz(levels, numLevels, userCapKhz)
+        : numLevels;
+    if (userCapKhz > 0u && uidx < effShellCap) {
+        effShellCap = uidx;
+    }
+    if (domain == 0u && bgCapPerfKhz > 0u && !burstActive) {
+        const uint32_t bidx = scmiLevelAtMostKhz(levels, numLevels, bgCapPerfKhz);
+        if (bidx < effShellCap) effShellCap = bidx;
+    }
+    if (modeIdx < effShellCap) effShellCap = modeIdx;
+    uint32_t maxBoostIdx = (modeIdx > topSustainedIdx) ? modeIdx : topSustainedIdx;
+    if (userCapKhz > 0u && uidx < maxBoostIdx) {
+        maxBoostIdx = uidx;
+    }
+    const bool applyMcCap = allCoreHot && !ownHold && (!burstActive || mcHotCapUserOverride) && (mcHotCapKhz > 0u);
+    if (applyMcCap) {
+        const uint32_t midx = scmiLevelAtMostKhz(levels, numLevels, mcHotCapKhz);
+        if (midx < effShellCap) effShellCap = midx;
+        if (midx < maxBoostIdx) maxBoostIdx = midx;
+    }
+    const bool allowBoost = !pacedOff && (domain == 1u) && turbo &&
+                            ((burstActive && !mcHotCapUserOverride) || !(allCoreHot && mcHotCapKhz > 0u));
+    return { effShellCap, maxBoostIdx, allowBoost };
 }
 
 inline uint32_t cpuGovStep(const ScmiPerfLevel *levels, uint32_t numLevels,
@@ -1372,8 +1428,8 @@ inline uint32_t gpuDcvsStep(const uint32_t *oppMhz, GpuDcvsState &st,
             st.activeRenderStreak = 0u;
         }
     } else if (st.curOpp == 1u && fenceMoved && busyPct >= 46u) {
-        // Low-OPP escape: at 195 MHz, busyPct >= 46% (~90 MHz-eq) traps 120 Hz Metal post-wake
-        // rendering at 195 MHz / 40-50 Hz because workMhz <= 195 < 280 never enters activeRender.
+        // Low-OPP escape: at 195 MHz, busyPct >= 46% (~90 MHz-eq) traps >=50 Hz / 120 Hz Metal
+        // post-wake rendering at 195 MHz because workMhz <= 195 < 280 never enters activeRender.
         st.quietRenderStreak = 0u;
         if (st.activeRenderStreak < 3u) ++st.activeRenderStreak;
     } else if (st.curOpp == 2u && st.activeRender && fenceMoved && workMhz >= 65ULL) {
@@ -1795,6 +1851,10 @@ inline void ddrMultiTierSyncState(const DdrMultiTierConfig &cfg,
 
 inline uint32_t ddrMultiTierAcvMask(int8_t tier, uint32_t acvAutoMask) {
     return (tier >= 3) ? (acvAutoMask & 0xfu) : 0u;
+}
+
+inline bool ddrOffShouldRelease(uint32_t curKbps, uint32_t lowKbps = 4800000u) {
+    return curKbps > lowKbps;
 }
 
 inline uint32_t ddrAutoStepMultiTier(const DdrMultiTierConfig &cfg,

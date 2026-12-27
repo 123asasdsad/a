@@ -1415,10 +1415,15 @@ class DailyWorkloadTests(unittest.TestCase):
             for ph in sc_data.get("phases") or []:
                 for act_list_key in ("actions", "touch_actions"):
                     for act in ph.get(act_list_key) or []:
-                        if act.get("op") in ("tap", "double_tap", "long_press"):
-                            x, y = act.get("x"), act.get("y")
-                            if isinstance(x, (int, float)) and isinstance(y, (int, float)) and (0 < x <= 1.0 and 0 < y <= 1.0):
-                                self.assertTrue(act.get("norm") is True, f"{sc_file.name}: {act} missing norm=true")
+                        if act.get("op") in ("tap", "dblclick", "hold", "drag", "scroll"):
+                            coords = [
+                                (act.get("x"), act.get("y")),
+                                (act.get("x1"), act.get("y1")),
+                                (act.get("x2"), act.get("y2")),
+                            ]
+                            for x, y in coords:
+                                if isinstance(x, (int, float)) and isinstance(y, (int, float)) and (0 < x <= 1.0 and 0 < y <= 1.0):
+                                    self.assertTrue(act.get("norm") is True, f"{sc_file.name}: {act} missing norm=true")
             if sc_file.name.startswith("l3_thermal_soak_"):
                 slo_d = sc_data.get("slo") or {}
                 self.assertNotIn("min_fps", slo_d)
@@ -1456,6 +1461,180 @@ class DailyWorkloadTests(unittest.TestCase):
                  mock.patch.object(dw_mod, "_sleep_interruptible", side_effect=_trigger_sig):
                 rc_w = dw_mod.cmd_run_or_watch(watch_ns, "watch")
             self.assertEqual(rc_w, 0)
+
+    def test_cold_diff_rev2_regressions_o1_to_o10_and_d7(self) -> None:
+        import argparse
+        import signal
+        import subprocess
+        import threading
+        import daily_workload as dw_mod
+        import pad_ui as pad_ui_mod
+        from unittest import mock
+
+        # O1: shell_task rc=1, launch_app frontmost_ms=None, ui_actions ok=False MUST fail phase_errors!
+        o1_rep = {
+            "meta": {
+                "slo": {"max_ui_hangs": 0},
+                "invariants": {"ok": True, "smmu_err_delta": 0, "new_ips": 0, "pid_drift": {}},
+            },
+            "phases": [
+                summarize_phase("sh_fail", [], {"type": "shell_task", "shell": {"rc": 1}}),
+                summarize_phase("la_fail", [], {"type": "launch_app", "launch": {"app": "Safari", "frontmost_ms": None}}),
+                summarize_phase("ui_fail", [], {"type": "ui_actions", "ui": {"result": {"ok": False, "error": "boom"}}}),
+            ],
+        }
+        o1_res = evaluate_slo_gates(o1_rep)
+        self.assertFalse(o1_res["passed"])
+        o1_chk = {(c["name"], c["phase"]): c for c in o1_res["checks"]}
+        self.assertEqual(set(o1_chk[("phase_errors", "overall")]["actual"]), {"sh_fail", "la_fail", "ui_fail"})
+
+        # O2 + O3: Missing swapins/tsens/mem_free, missing per-phase perf_mhz, collector_error, thermal_gate failed MUST fail SLO!
+        o2_rep = {
+            "meta": {
+                "slo": {"max_swapins_per_s": 50.0, "max_tsens_c": 95.0, "min_mem_free_pct": 5.0, "min_perf_mhz_mean": 1800.0, "require_clean_env": True},
+                "invariants": {"ok": True, "smmu_err_delta": 0, "new_ips": 0, "pid_drift": {}},
+                "collector_error": "ssh broken pipe",
+                "thermal_gate": {"enabled": True, "passed": False, "reason": "sensors_unreadable"},
+                "bg_noise_audit": {"clean": False, "error": "ps_unreadable"},
+            },
+            "phases": [
+                summarize_phase("p1", [], {"type": "jank_bench", "fb_perf_expected": True, "fb_perf": {"flips": 100, "fps": 110.0, "active_fps": 110.0, "drop": 0, "scan_ovl": 0}, "jank_bench": {"avg_fps": 110.0}}),
+            ],
+        }
+        o2_res = evaluate_slo_gates(o2_rep)
+        self.assertFalse(o2_res["passed"])
+        o2_names = {c["name"] for c in o2_res["checks"] if not c["passed"]}
+        self.assertTrue({"collector_ok", "thermal_cooldown_gate", "bg_noise_clean", "max_swapins_per_s", "max_tsens_c", "min_mem_free_pct", "min_perf_mhz_mean"} <= o2_names, o2_names)
+
+        # O3: capture_user_checkpoint with empty PS returns clean=False, and check-env with unreadable temps returns 1!
+        with tempfile.TemporaryDirectory() as td:
+            ctx = dw_mod.HarnessContext(
+                out_dir=Path(td), target="macos@fe80::1%en0", is_ipv6=True,
+                pad=None, with_serial=False, sample_on_spike=False, log_on_spike=False,
+            )
+            ctx.ssh = lambda cmd, timeout=10.0: (1, "", "ssh fail")  # type: ignore[method-assign]
+            u = ctx.capture_user_checkpoint()
+            self.assertFalse(u["bg_noise_audit"]["clean"])
+
+            ce_ns = argparse.Namespace(no_serial=True, host="macos@fe80::1%en0", no_lease=True, lease_wait=5.0, json=True)
+            with mock.patch.object(dw_mod, "resolve_ssh_target", return_value=("macos@fe80::1%en0", True)), \
+                 mock.patch.object(dw_mod.HarnessContext, "ssh", return_value=(1, "", "err")), \
+                 mock.patch.object(dw_mod.HarnessContext, "close"):
+                self.assertEqual(dw_mod.cmd_check_env(ce_ns), 1)
+
+            # O4 & O8: BackgroundWorkloadManager honors long soak TTL (>1200s) and uses process-group kill for shell workers
+            mgr_long = dw_mod.BackgroundWorkloadManager(ctx, scope="soak", default_ttl_s=4200)
+            c_cpu = mgr_long._build_stressor_cmd({"type": "cpu_pulse", "workers": 1})
+            c_sh = mgr_long._build_stressor_cmd({"type": "shell", "cmd": "sleep 30"})
+            self.assertIn("$dl=time()+4200", c_cpu)
+            self.assertIn("setpgrp(0, 0)", c_sh)
+            self.assertIn("alarm(4200)", c_sh)
+
+        # O5: Real firmware serial error strings MUST be rejected by _apply_variant_cmd!
+        for fw_err in (
+            "[s6] unknown subcommand; try 's6 help'",
+            "[dpu] usage: dpu <subcmd>",
+            "ERR: bad value",
+            "[ddr] auto REFUSED",
+            "",
+        ):
+            class _FakePad:
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+                def serial_exec(self, _c, _e, timeout=6.0): return fw_err
+            with mock.patch.object(dw_mod, "PadUI", return_value=_FakePad()):
+                with self.assertRaises(RuntimeError, msg=f"Should reject: {fw_err!r}"):
+                    dw_mod._apply_variant_cmd("serial:s6 typo", with_serial=True, host_override=None, use_lease=False)
+
+        # O6 + D7: ABBA restores variant A in finally EVEN WHEN variant B command fails AND uses one outer lease!
+        with tempfile.TemporaryDirectory() as td:
+            applied: list[str] = []
+            leases_entered: list[str] = []
+            def _fake_apply(cmd, **_kw):
+                applied.append(cmd)
+                if cmd == "ssh:set_b":
+                    raise RuntimeError("B ssh timeout after apply")
+            class _FakeLease:
+                def __init__(self, **kw): self.owner = kw.get("owner", "")
+                def __enter__(self): leases_entered.append(self.owner); return self
+                def __exit__(self, *a): return False
+            abba_ns = argparse.Namespace(
+                scenario="l1_fluency_micro", a_name="A", b_name="B", a_cmd="ssh:set_a", b_cmd="ssh:set_b",
+                pairs=1, tag="t_restore", out_dir=td, allow_diff_key=[], no_serial=True,
+                host="macos@fe80::1%en0", no_lease=False, lease_wait=5.0, strict=False,
+            )
+            def _fake_run(ns, _mode):
+                p = Path(ns.out_dir) / ns.tag
+                p.mkdir(parents=True, exist_ok=True)
+                (p / "report.json").write_text('{"meta":{"tag":"ok","preconditions":{}},"phases":[]}\n', encoding="utf-8")
+                return 0
+            with mock.patch.object(dw_mod, "DeviceLease", _FakeLease), \
+                 mock.patch.object(dw_mod, "_apply_variant_cmd", side_effect=_fake_apply), \
+                 mock.patch.object(dw_mod, "cmd_run_or_watch", side_effect=_fake_run):
+                with self.assertRaises(RuntimeError):
+                    dw_mod.cmd_abba(abba_ns)
+            self.assertEqual(len(leases_entered), 1)
+            self.assertEqual(applied, ["ssh:set_a", "ssh:set_b", "ssh:set_a"])
+
+        # O7: Generated Perl for measure_app_switch returns error (timed_out=False) when `open -a` fails!
+        pui = pad_ui_mod.PadUI.__new__(pad_ui_mod.PadUI)
+        captured: list[str] = []
+        pui._ssh_check = lambda cmd, timeout=10.0, desc="": (captured.append(cmd) or '{"ok":true,"timed_out":false,"switch_ms":10.0}')  # type: ignore[method-assign]
+        pui.measure_app_switch("NonExistentApp_OPD2515_XYZ", bundle_id="com.invalid.none", timeout_s=0.5)
+        import shlex as _shlex
+        perl_src = _shlex.split(captured[0])[2]
+        cp = subprocess.run(["/usr/bin/perl", "-e", perl_src, "--", "NonExistentApp_OPD2515_XYZ_99999", "com.invalid.none", "0.5"], capture_output=True, text=True)
+        self.assertEqual(cp.returncode, 0, cp.stderr)
+        parsed_o7 = json.loads(cp.stdout.strip().splitlines()[-1])
+        self.assertFalse(parsed_o7["ok"])
+        self.assertFalse(parsed_o7["timed_out"])
+        self.assertIn("open_failed", str(parsed_o7.get("error", "")))
+
+        # O9: distill sets target_hz=60 and hang_check_apps=["Safari"] (no false DISPLAY_JANK_120HZ!)
+        distilled = distill_scenario_from_run({"meta": {"tag": "w"}}, [], name="d60", duration_s=60)
+        self.assertEqual(distilled["phases"][1]["target_hz"], 60)
+        self.assertEqual(distilled["phases"][1]["hang_check_apps"], ["Safari"])
+
+        # O10: SIGHUP SIG_IGN (nohup) is preserved by cmd_run_or_watch!
+        if hasattr(signal, "SIGHUP"):
+            orig_hup = signal.getsignal(signal.SIGHUP)
+            try:
+                signal.signal(signal.SIGHUP, signal.SIG_IGN)
+                seen_hup = []
+                def _check_hup(_s, ev):
+                    seen_hup.append(signal.getsignal(signal.SIGHUP))
+                    ev.set()
+                with tempfile.TemporaryDirectory() as td:
+                    w_ns = argparse.Namespace(
+                        duration=0.0, with_serial=False, batt_suspend=False,
+                        tag="w_nohup", out_dir=td, host="macos@fe80::1%en0",
+                        interval=2, top_n=5, lease_wait=5.0, no_lease=True,
+                        temp_warn=72.0, temp_ramp=8.0, spike_cooldown=30.0,
+                        no_flight_recorder=True, no_sample=True, no_oslog=True,
+                        batt_suspend_sec=120, batt_suspend_renew_s=85.0, batt_settle_s=1.0,
+                        lightweight=True, force_flight_recorder=False, wait_cool=None,
+                        cool_timeout=10.0, wait_quiet_bg=0.0, reset_safari_state=False,
+                        quiet=True, verbose=False,
+                    )
+                    class _FC:
+                        def __init__(self, *a, **kw): self.ticks = []; self.error = None
+                        def set_phase(self, _p): pass
+                        def start(self): pass
+                        def stop(self): pass
+                    with mock.patch.object(dw_mod, "resolve_ssh_target", return_value=("macos@fe80::1%en0", True)), \
+                         mock.patch.object(dw_mod, "StreamCollector", _FC), \
+                         mock.patch.object(dw_mod.HarnessContext, "capture_user_checkpoint", return_value={"klog_head": 0, "pids": {}, "ips": [], "bg_noise_audit": {"clean": True}}), \
+                         mock.patch.object(dw_mod.HarnessContext, "capture_kernel_checkpoint", return_value={}), \
+                         mock.patch.object(dw_mod.HarnessContext, "close"), \
+                         mock.patch.object(dw_mod, "_sleep_interruptible", side_effect=_check_hup):
+                        dw_mod.cmd_run_or_watch(w_ns, "watch")
+                self.assertEqual(seen_hup, [signal.SIG_IGN])
+            finally:
+                signal.signal(signal.SIGHUP, orig_hup)
+
+        # D7: preflight_audit.py includes daily_workload_assets.py in test_daily_workload cache deps
+        pf_txt = (SCRIPTS_DIR / "preflight_audit.py").read_text(encoding="utf-8")
+        self.assertIn("scripts/daily_workload_assets.py", pf_txt)
 
 
 if __name__ == "__main__":

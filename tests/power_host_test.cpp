@@ -2631,6 +2631,63 @@ static void testPhase2M2WakeBurstAndMultiTierDdr() {
         }
         assert(v == 4800000u);
     }
+
+    // 6g. Rev2 Cold-Diff Red->Green: OPEN-A (gear 8 hysteresis 41.2 -> 40.5 C), OPEN-B (mcapUserOverride & ownHold),
+    //     D7 (ddrOffShouldRelease for 9.6/12.8/16.5G & OPEN-6 fb perf split line lengths < 384B).
+    {
+        // OPEN-A: shell rises to 41.2 C (enters gear 8, pressure=1) then cools to 40.5 C (still gear 8, pressure=1):
+        // burst MUST remain OFF until gear 8 hysteresis exits (< 40.0 C)!
+        int32_t sg = shellGearStep(-1, 412);
+        assert(sg == 8 && shellGearPressure(sg) == 1u);
+        sg = shellGearStep(sg, 405);
+        assert(sg == 8 && shellGearPressure(sg) == 1u);
+        InteractiveBurstState g8st = {};
+        g8st.init(bcfg.maxBurstMs);
+        assert(!interactiveBurstStep(bcfg, g8st, 12u, true, false, false, 700, 405, false, true, true,
+                                     (shellGearPressure(sg) > 0u) || (sg >= 8)));
+        sg = shellGearStep(sg, 398);
+        assert(sg < 8 && shellGearPressure(sg) == 0u);
+        assert(interactiveBurstStep(bcfg, g8st, 12u, true, false, false, 700, 398, false, true, true,
+                                    (shellGearPressure(sg) > 0u) || (sg >= 8)));
+
+        // OPEN-B: explicit user `freq mcap 1500 1500` (mcHotCapUserOverride=true) MUST stay enforced during burst,
+        // and explicit `ownHold` (`cpu.hold`/`cpu.holdms`) MUST NOT be lifted by non-touch burst!
+        const uint32_t m1500 = scmiLevelAtMostKhz(primeLvls, 25u, 1500000u);
+        const CpuDomainBurstCaps mcUserCaps = computeCpuDomainBurstCaps(
+            primeLvls, 25u, 1u, 20u, 20u, 0u, 0u, 24u, 1500000u, true,
+            true, false, true, true, false);
+        assert(mcUserCaps.effShellCap == m1500 && mcUserCaps.maxBoostIdx == m1500 && !mcUserCaps.allowBoost);
+        const CpuDomainBurstCaps uCap3500 = computeCpuDomainBurstCaps(
+            primeLvls, 25u, 1u, 20u, 20u, 3500000u, 0u, 24u, 0u, false,
+            false, false, true, true, false);
+        assert(primeLvls[uCap3500.maxBoostIdx].khz <= 3500000u);
+        assert(!burstLiftsCpuBounce(false, true, true));  // non-touch burst does NOT lift ownHold
+        assert(burstLiftsCpuBounce(true, true, true));    // real touch/HID input still lifts
+        assert(burstLiftsCpuBounce(false, true, false));  // without ownHold, burst lifts normally
+
+        // D7: gov-off ddr auto off releases 9.6/12.8/16.5G, ignores 4.8G
+        assert(ddrOffShouldRelease(9600000u));
+        assert(ddrOffShouldRelease(12800000u));
+        assert(ddrOffShouldRelease(16500000u));
+        assert(!ddrOffShouldRelease(4800000u));
+
+        // OPEN-6: verify both halves of fbPerfDump stay comfortably below sm8845_usbcon_printf 384B buffer even on 120s+ extreme counts
+        char p1[384], p2[384];
+        const int n1 = std::snprintf(
+            p1, sizeof(p1),
+            "\r\n[fb] perf: active=%u win=%llums flips=%u distinct=%u distinct_fps=%u.%u intf=%u fps=%u.%u "
+            "active_fps=%u.%u active_ms=%llu frame_p50_ms=%u.%02u frame_p95_ms=%u.%02u fps_p99_ms=%u.%02u "
+            "dt_max_ms=%u.%02u idle_gaps=%u ",
+            2u, 999999ULL, 999999u, 999999u, 120u, 9u, 999999u, 120u, 9u,
+            120u, 9u, 999999ULL, 999u, 99u, 999u, 99u, 999u, 99u, 999u, 99u, 9999u);
+        const int n2 = std::snprintf(
+            p2, sizeof(p2),
+            "jank12ms=%u jank16ms=%u jank33ms=%u "
+            "lag_late=%u fence_max_us=%u latch_max_us=%u in2photon_p50_ms=%u.%02u in2photon_p95_ms=%u.%02u "
+            "scan_ovl=%u drop=%u cb3_fsr=0x%x\r\n",
+            99999u, 99999u, 99999u, 99999u, 9999999u, 9999999u, 999u, 99u, 999u, 99u, 9999u, 9999u, 0xffffffffu);
+        assert(n1 > 0 && n1 < 350 && n2 > 0 && n2 < 350);
+    }
 }
 
 int main() {

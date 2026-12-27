@@ -1282,7 +1282,8 @@ static void govTickOnce() {
                                            burstEn && gPowerMode != kPowerSaver,
                                            off || pacedOff, lowest,
                                            ts.overallMaxDeciC, gGov.lastShellDeciC,
-                                           hardCapTripped, burstTrig, burstDem);
+                                           hardCapTripped, burstTrig, burstDem,
+                                           (p > 0u) || (gGov.shellGear >= 8));
         __atomic_store_n(&opd2515_prime_ui_hint,
                          computePrimeUiHint(off || pacedOff, renderFloorKhz != 0u, burstActive, inputActive),
                          __ATOMIC_RELAXED);
@@ -1293,39 +1294,24 @@ static void govTickOnce() {
             opd2515_psci_idle_set_ui_until(nowAbs + hold);
         }
         const bool ownHold = gPowerMode == kPowerStock && (gTuneHoldMhz | gTuneHoldMs) != 0u;   // whoever chose how long and how fast has chosen the all-core limit too
+        const bool mcUserOverride = (__atomic_load_n(&gMcHotCapUserOverride, __ATOMIC_ACQUIRE) != 0u);
         for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
-            uint32_t effShellCap = burstActive ? gScmi.dom[d].topSustainedIdx : shellCapIdx[d];
-            const uint32_t ucap = __atomic_load_n(&gUserCpuCapKhz[d], __ATOMIC_ACQUIRE);
-            const uint32_t uidx = (ucap > 0u)
-                ? scmiLevelAtMostKhz(gScmi.dom[d].levels, gScmi.dom[d].numLevels, ucap)
-                : gScmi.dom[d].numLevels;
-            if (burstActive && ucap > 0u && uidx < effShellCap) {
-                effShellCap = uidx;
-            }
-            if (d == 0u && bgCapPerfKhz > 0u && !burstActive) {
-                const uint32_t bidx = scmiLevelAtMostKhz(gScmi.dom[0].levels, gScmi.dom[0].numLevels, bgCapPerfKhz);
-                if (bidx < effShellCap) effShellCap = bidx;
-            }
             const uint32_t topIdx = gScmi.dom[d].topSustainedIdx;
             const uint32_t holdKhz = gTuneHoldMhz != 0u ? gTuneHoldMhz * 1000u : kStockHoldKhz[d];
             const bool later = gPowerMode == kPowerStock && cpuHoldLater(gHoldLoadMs[d], gTuneHoldMs,
                 gGov.dom[d].curIdx >= scmiLevelAtMostKhz(gScmi.dom[d].levels, gScmi.dom[d].numLevels, holdKhz), tickMs);
+            const bool bounceLifted = later || (!off && burstLiftsCpuBounce(inputActive, burstActive, ownHold));
             const uint32_t modeIdx = powerModeTopIdx(gPowerMode, gScmi.dom[d].levels, gScmi.dom[d].numLevels, d, holdKhz,
-                                                     gBounce[d], gGov.dom[d].curIdx, tickMs, later || (!off && (inputActive || burstActive)));
-            if (modeIdx < effShellCap) effShellCap = modeIdx;
-            gGov.cfg[d].maxBoostIdx = modeIdx > topIdx ? modeIdx : topIdx;
-            if (ucap > 0u && uidx < gGov.cfg[d].maxBoostIdx) {
-                gGov.cfg[d].maxBoostIdx = uidx;
-            }
-            if (allCoreHot && !ownHold && !burstActive) {
-                const uint32_t mcap = __atomic_load_n(&gMcHotCapKhz[d], __ATOMIC_ACQUIRE);
-                if (mcap > 0u) {
-                    const uint32_t midx = scmiLevelAtMostKhz(gScmi.dom[d].levels, gScmi.dom[d].numLevels, mcap);
-                    if (midx < effShellCap) effShellCap = midx;
-                }
-            }
-            gGov.cfg[d].allowBoost = !pacedOff && (d == 1u) && turbo &&
-                                     (burstActive || !(allCoreHot && __atomic_load_n(&gMcHotCapKhz[1], __ATOMIC_ACQUIRE) > 0u));
+                                                     gBounce[d], gGov.dom[d].curIdx, tickMs, bounceLifted);
+            const uint32_t ucap = __atomic_load_n(&gUserCpuCapKhz[d], __ATOMIC_ACQUIRE);
+            const uint32_t mcap = __atomic_load_n(&gMcHotCapKhz[d], __ATOMIC_ACQUIRE);
+            const CpuDomainBurstCaps dcaps = computeCpuDomainBurstCaps(
+                gScmi.dom[d].levels, gScmi.dom[d].numLevels, d, topIdx, shellCapIdx[d],
+                ucap, bgCapPerfKhz, modeIdx, mcap, mcUserOverride,
+                allCoreHot, ownHold, burstActive, turbo, pacedOff);
+            const uint32_t effShellCap = dcaps.effShellCap;
+            gGov.cfg[d].maxBoostIdx    = dcaps.maxBoostIdx;
+            gGov.cfg[d].allowBoost     = dcaps.allowBoost;
             const uint32_t darkMs = darkBusyMs(d, busiest[d], pacedOff && gTuneDark != 0u, nowAbs);   // 0 = 1.2 GHz in the dark for all work
             const uint32_t rawThermCeil = thermOn
                 ? (burstActive ? gGov.tcap[d].capIdx : gGov.tcap[d].effectiveCeiling())
@@ -2050,7 +2036,7 @@ static void stage7Worker(void *, wait_result_t) {
             if (__atomic_load_n(&gDdr.acvCurMask, __ATOMIC_ACQUIRE) != 0u) {
                 (void)ddrVoteAcv(0u, true);
             }
-            if (__atomic_load_n(&gDdr.curKbps, __ATOMIC_ACQUIRE) > 4800000u &&
+            if (ddrOffShouldRelease(__atomic_load_n(&gDdr.curKbps, __ATOMIC_ACQUIRE)) &&
                 ddrVoteKbps(4800000u, true, true) == 0) {
                 gDdr.autoSt = { 0, 0u, 0u };
                 __atomic_store_n(&gDdr.state, 0, __ATOMIC_RELEASE);
@@ -2613,7 +2599,7 @@ extern "C" int opd2515_ddr_set_auto(uint32_t on) {
                 if (__atomic_load_n(&gDdr.acvCurMask, __ATOMIC_ACQUIRE) != 0u) {
                     (void)ddrVoteAcv(0u, true);
                 }
-                if (__atomic_load_n(&gDdr.curKbps, __ATOMIC_ACQUIRE) > 4800000u &&
+                if (ddrOffShouldRelease(__atomic_load_n(&gDdr.curKbps, __ATOMIC_ACQUIRE)) &&
                     ddrVoteKbps(4800000u, true, true) == 0) {
                     gDdr.autoSt = { 0, 0u, 0u };
                     __atomic_store_n(&gDdr.state, 0, __ATOMIC_RELEASE);

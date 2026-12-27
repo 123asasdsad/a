@@ -1820,22 +1820,40 @@ def evaluate_slo_gates(report: dict[str, Any]) -> dict[str, Any]:
                 if ex.get("error"):
                     err_phases.append(p["name"])
                     continue
+                failed_sub = False
                 for sub_k in ("media", "pm_sleep"):
                     sub = ex.get(sub_k)
                     if isinstance(sub, dict) and sub.get("ok") is False:
-                        err_phases.append(p["name"])
+                        failed_sub = True
                         break
-                else:
-                    for sub_k in ("jank_bench", "fixture"):
+                if not failed_sub:
+                    for sub_k in ("jank_bench", "fixture", "shell"):
                         sub = ex.get(sub_k)
                         if isinstance(sub, dict) and sub.get("rc") is not None and int(sub["rc"]) != 0:
-                            err_phases.append(p["name"])
+                            failed_sub = True
                             break
+                if not failed_sub:
+                    la = ex.get("launch")
+                    if isinstance(la, dict) and la.get("frontmost_ms") is None:
+                        failed_sub = True
+                if not failed_sub:
+                    ui = ex.get("ui")
+                    if isinstance(ui, dict) and isinstance(ui.get("result"), dict) and ui["result"].get("ok") is False:
+                        failed_sub = True
+                if failed_sub:
+                    err_phases.append(p["name"])
             check("phase_errors", "overall", err_phases, "== []", len(err_phases) == 0, "P0")
+
+        if meta.get("collector_error"):
+            check("collector_ok", "overall", str(meta["collector_error"]), "== None", False, "P0")
+
+        tg_meta = meta.get("thermal_gate") or {}
+        if tg_meta.get("enabled") and not tg_meta.get("passed", False):
+            check("thermal_cooldown_gate", "overall", tg_meta.get("reason") or "failed", "== passed", False, "P0")
 
         if slo.get("require_clean_env"):
             bg = meta.get("bg_noise_audit") or {}
-            clean = bool(bg.get("clean", True))
+            clean = bool(bg.get("clean", False))
             check("bg_noise_clean", "overall", clean, "== True", clean, "P1")
 
         # Per-phase / scenario-level metric gates (apply scenario active SLOs only to benchmark phases;
@@ -1970,17 +1988,22 @@ def evaluate_slo_gates(report: dict[str, Any]) -> dict[str, Any]:
                     thr = float(p_slo["max_switch_p99_ms"])
                     check("max_switch_p99_ms", pname, sw_lat["p99"], f"<= {thr}", float(sw_lat["p99"]) <= thr, "P1")
 
-                # Per-phase fail-closed: any phase-level required metric (or expected fb_perf/jank_bench
-                # metric on this active phase) that was missing fails on this phase!
+                # Per-phase fail-closed: any phase-level required metric (or expected fb_perf/jank_bench/
+                # telemetry metric on this active phase) that was missing fails on this phase!
                 expects_fb = bool(ex.get("fb_perf_expected")) or (ptype in ("interactive_loop", "soak_loop", "jank_bench", "media_play"))
                 expects_jb = (ptype == "jank_bench")
+                tick_metric_keys = {"min_perf_mhz_mean", "min_prime_mhz_mean"}
                 for req_k in phase_metric_keys:
                     if req_k in phase_seen:
                         continue
                     if ph_slo.get(req_k) is not None:
                         check(req_k, pname, "MISSING", f"required ({ph_slo[req_k]})", False, "P0")
                     elif p_slo.get(req_k) is not None:
-                        if (req_k in fb_metric_keys and expects_fb) or (req_k in jb_metric_keys and expects_jb):
+                        if (
+                            (req_k in fb_metric_keys and expects_fb)
+                            or (req_k in jb_metric_keys and expects_jb)
+                            or (req_k in tick_metric_keys and (expects_fb or expects_jb))
+                        ):
                             check(req_k, pname, "MISSING", f"required ({p_slo[req_k]})", False, "P0")
 
             tmax = (p.get("tsens_max_c") or {}).get("max")
@@ -2038,6 +2061,9 @@ def evaluate_slo_gates(report: dict[str, Any]) -> dict[str, Any]:
             "max_switch_p50_ms",
             "max_switch_p95_ms",
             "max_switch_p99_ms",
+            "max_tsens_c",
+            "max_swapins_per_s",
+            "min_mem_free_pct",
             "max_wired_slope_mb_per_min",
             "max_windowserver_slope_mb_per_min",
             "max_perf_degradation_pct",
@@ -2932,11 +2958,12 @@ def distill_scenario_from_run(
             {
                 "name": "interactive_multiapp_loop",
                 "type": "interactive_loop",
+                "target_hz": 60,
                 "duration_s": max(30, int(duration_s)),
                 "fb_perf": True,
                 "sys_trace_ms": 200,
                 "hang_check": True,
-                "hang_check_apps": [switch_apps[0]] if switch_apps else ["Safari"],
+                "hang_check_apps": ["Safari"],
                 "switch_apps": switch_apps,
                 "actions": [
                     {"op": "swipe", "direction": "up", "distance": 0.45, "ms": 220},
