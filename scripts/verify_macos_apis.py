@@ -64,7 +64,7 @@ RE_PROGRESS = re.compile(r"^\[SOAK-PROGRESS\]\s+(.*)$")
 RE_SUMMARY = re.compile(r"^=== SUMMARY:\s+(\d+)\s+passed,\s+(\d+)\s+failed\s+===$")
 RE_VT_MEDIA = re.compile(r"media:\s*open=(\d+)\s+close=(\d+)")
 RE_VT_HOST = re.compile(
-    r"host:\s*sess=(\d+)\s+in=(\d+)\s+out=(\d+)\s+drop=(\d+)\s+skip=(\d+)\s+err=(\d+)"
+    r"host:\s*sess=(\d+)\s+in=(\d+)\s+out=(\d+)(?:\s+copied=\d+)?\s+drop=(\d+)\s+skip=(\d+)\s+err=(\d+)"
 )
 RE_AUDIO_MIC = re.compile(
     r"\[audio\]\s+mic:\s+published=(\d+)\s+periods=(\d+)\s+pushed=(\d+)\s+popped=(\d+)\s+"
