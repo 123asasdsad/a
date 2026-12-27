@@ -9,14 +9,6 @@ import Combine
 import Foundation
 import IOKit.hidsystem
 
-struct OPDInputSourceItem: Identifiable, Equatable {
-    let id: String
-    let localizedName: String
-    let shortName: String
-    let isChinese: Bool
-    let isSelected: Bool
-}
-
 @MainActor
 final class OPDInputSourceManager: ObservableObject {
     @Published private(set) var sources: [OPDInputSourceItem] = []
@@ -195,7 +187,7 @@ final class OPDInputSourceManager: ObservableObject {
             list.removeAll { $0.isChinese && !Self.isSystemIME($0.id) && !$0.id.lowercased().contains("opdrime") }
         }
 
-        sources = list
+        sources = OPDInputSourceItem.uniqueByID(list)
         let sourceChanged = currentSourceID != curID
         currentSourceID = curID
         language = curRef.flatMap { source in

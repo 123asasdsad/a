@@ -25,6 +25,20 @@ import Foundation
 
 // MARK: - Shared Pure Types
 
+struct OPDInputSourceItem: Identifiable, Equatable {
+    let id: String
+    let localizedName: String
+    let shortName: String
+    let isChinese: Bool
+    let isSelected: Bool
+
+    // TIS can repeat an ID. The Globe picker and cycling both need one entry per ID in system order.
+    static func uniqueByID(_ items: [Self]) -> [Self] {
+        var seen = Set<String>()
+        return items.filter { seen.insert($0.id).inserted }
+    }
+}
+
 public struct OPDEngineKeyRect: Equatable, Sendable {
     public let id: String
     public let primaryChar: String     // lowercase ASCII or label (e.g. "a", " ", "backspace")
